@@ -6,12 +6,15 @@ import argparse
 import asyncio
 import json
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import orjson
 
 from . import bench as bench_mod
 from . import fetch as fetch_mod
+from . import fit as fit_mod
+from . import report as report_mod
 from . import toolcall
 from .models import MODELS, REPO_ROOT, SETS, weights_dir
 from .telemetry import ThermalMonitor
@@ -146,6 +149,57 @@ def cmd_raw(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fit(args: argparse.Namespace) -> int:
+    hw = fit_mod.probe(weights_dir())
+    print(f"{hw.cpu_brand}")
+    print(f"  {hw.physical_cores} physical / {hw.logical_cores} logical cores | "
+          f"{hw.ram_total_gb} GB RAM ({hw.ram_available_gb} GB available) | "
+          f"{hw.disk_free_gb} GB free disk")
+    print(f"  gpu={hw.gpu} | {hw.thermal_sensors} thermal sensors | "
+          f"clocks={hw.clock_source}", flush=True)
+
+    keys = list(args.model) or sorted(MODELS)
+    plans: list[dict] = []
+    for key in keys:
+        try:
+            path = fetch_mod.resolve(key)
+        except SystemExit as exc:
+            print(f"  {key:<18} not downloaded ({exc})")
+            continue
+        plan = fit_mod.plan_for(key, path, hw, ctx_per_slot=args.ctx)
+        mark = "fits" if plan.fits else "NO FIT"
+        print(f"  {key:<18} {mark:<7} slots={plan.slots} threads={plan.threads} "
+              f"ctx={plan.ctx_per_slot} kv={plan.kv_quant} "
+              f"~{plan.rss_estimate_gb} GB (weights {plan.weights_gb} + kv {plan.kv_gb})")
+        for line in plan.rationale:
+            print(f"      - {line}")
+        for line in plan.warnings:
+            print(f"      ! {line}")
+        plans.append(asdict(plan))
+
+    if args.json:
+        out = _results("fit.json")
+        out.write_text(json.dumps({"hardware": asdict(hw), "plans": plans}, indent=2))
+        print(f"-> {out}")
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    hw = fit_mod.probe(weights_dir())
+    paths: dict[str, Path] = {}
+    for key in MODELS:
+        try:
+            paths[key] = fetch_mod.resolve(key)
+        except SystemExit:
+            continue
+    rows = report_mod.rank(RESULTS, hw, paths)
+    print(report_mod.format_table(rows))
+    print()
+    for line in report_mod.recommend(rows):
+        print(f"  {line}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m istari.bench")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -192,6 +246,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--kv-quant", default="f16", help="f16 | q8_0 | q4_0")
     p.add_argument("--flash-attn", default=None, choices=["on", "off", "auto"])
     p.set_defaults(func=cmd_raw)
+
+    p = sub.add_parser("fit", help="probe this machine and plan a serving config")
+    p.add_argument("--model", action="append", default=[], help="repeatable; default all")
+    p.add_argument("--ctx", type=int, default=4096, help="context per slot")
+    p.add_argument("--json", action="store_true", help="also write bench-results/fit.json")
+    p.set_defaults(func=cmd_fit)
+
+    p = sub.add_parser("report", help="rank models for this machine from bench-results")
+    p.set_defaults(func=cmd_report)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

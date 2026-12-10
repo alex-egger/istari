@@ -95,19 +95,21 @@ class _Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
         tokens = int(payload.get("max_tokens") or self.fake.tokens)
+        key = "reasoning_content" if self.fake.stream_mode == "reasoning" else "content"
         with self.fake.slot():  # models -np: past the slot count, streams queue
             time.sleep(self.fake.prefill_s)
             # An empty delta first, so TTFT is measured from real content.
             self.wfile.write(sse({"choices": [{"delta": {}}]}))
             self.wfile.flush()
             for _ in range(tokens):
-                self.wfile.write(sse({"choices": [{"delta": {"content": "x"}}]}))
+                self.wfile.write(sse({"choices": [{"delta": {key: "x"}}]}))
                 self.wfile.flush()
                 time.sleep(1.0 / self.fake.tok_s)
             if self.fake.emit_usage:
                 self.wfile.write(sse({"choices": [], "usage": {
                     "prompt_tokens": self.fake.prompt_tokens,
                     "completion_tokens": tokens,
+                    "prompt_tokens_details": {"cached_tokens": self.fake.cached_tokens},
                 }}))
                 self.wfile.flush()
         self.wfile.write(b"data: [DONE]\n\n")
@@ -120,7 +122,8 @@ class FakeLlama:
     def __init__(self, *, slots: int = 1, tok_s: float = 500.0, prefill_s: float = 0.05,
                  tokens: int = 40, prompt_tokens: int = 2700, emit_usage: bool = True,
                  tool_mode: str = "sane", fail_status: int = 0, rss_gb: float = 4.0,
-                 threads: int = 12, ctx_per_slot: int = 4096) -> None:
+                 threads: int = 12, ctx_per_slot: int = 4096,
+                 stream_mode: str = "content", cached_tokens: int = 0) -> None:
         self.slots = slots
         self.tok_s = tok_s
         self.prefill_s = prefill_s
@@ -130,6 +133,10 @@ class FakeLlama:
         self.tool_mode = tool_mode
         self.fail_status = fail_status
         self.rss_gb = rss_gb
+        # "reasoning" reproduces a model that thinks and never emits content,
+        # which is what LFM2.5 does under this workload.
+        self.stream_mode = stream_mode
+        self.cached_tokens = cached_tokens
         self.requests: list[dict] = []
         self._lock = threading.Lock()
         self._sem = threading.Semaphore(slots)

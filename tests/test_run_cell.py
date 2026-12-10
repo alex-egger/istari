@@ -218,3 +218,36 @@ def test_cmd_verify_is_inconclusive_when_the_server_errors(monkeypatch, tmp_path
     assert cli_mod.cmd_verify(_verify_args()) == 2
     written = json.loads((tmp_path / f"verify-{MODEL}-np1.json").read_text())
     assert written["verdict"] == "inconclusive"
+
+
+# ---------- what the cell actually measured ----------
+
+def test_reasoning_only_stream_is_flagged_and_still_measures_ttft():
+    # Regression: a model that thinks streams reasoning_content and never emits
+    # content. Ignoring that field made TTFT fall back to latency, the decode
+    # rate come out as 0.0, and the cell look like a fast model.
+    out = measure(FakeLlama(slots=1, stream_mode="reasoning"))
+    assert out["content_requests"] == 0
+    assert out["reasoning_only_requests"] == 4
+    assert out["ttft_p50_s"] < out["wall_s"], "TTFT must not fall back to latency"
+    assert out["decode_tok_s_p50"] > 0
+
+
+def test_cached_tokens_are_recorded():
+    out = measure(FakeLlama(slots=1, cached_tokens=1368))
+    assert out["cached_fraction"] == pytest.approx(1368 / 2700, rel=0.01)
+
+
+def test_truncated_requests_are_counted():
+    # The corpus asks for max_tokens=TOKENS and the fake emits exactly that.
+    out = measure(FakeLlama(slots=1), n=2)
+    assert out["truncated_requests"] == 2
+
+
+def test_payload_pins_temperature():
+    # The server default is 0.8, which made identical prompts produce different
+    # output lengths and cells stop being comparable.
+    server = FakeLlama(slots=1)
+    with server:
+        asyncio.run(bench_mod.run_cell(server, MODEL, corpus(1), 1, repeats=1, warmup=0))
+    assert server.requests[0]["temperature"] == 0.0

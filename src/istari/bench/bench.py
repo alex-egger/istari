@@ -136,6 +136,14 @@ class Sample:
     latency_s: float
     prompt_tokens: int
     output_tokens: int
+    # A prefix-cache hit is reported by the server, so cache state is measured
+    # rather than inferred from a suspiciously small TTFT.
+    cached_tokens: int = 0
+    # A model that thinks streams reasoning_content and never emits content.
+    # Counting that as throughput measures the wrong thing entirely.
+    saw_content: bool = False
+    saw_reasoning: bool = False
+    ttft_content_s: float | None = None
 
     @property
     def decode_tok_s(self) -> float:
@@ -144,12 +152,18 @@ class Sample:
 
 
 async def one_request(client: httpx.AsyncClient, url: str, model: str, req: dict,
-                      sem: asyncio.Semaphore) -> Sample:
+                      sem: asyncio.Semaphore, temperature: float = 0.0) -> Sample:
+    # temperature is pinned because the server default is 0.8: identical prompts
+    # then produce different output lengths, and a cell's throughput stops being
+    # comparable to the next one.
     payload = {"model": model, "stream": True, "stream_options": {"include_usage": True},
-               **DEFAULT_EXTRA, **req}
+               "temperature": temperature, **DEFAULT_EXTRA, **req}
     async with sem:
         start = time.perf_counter()
         ttft: float | None = None
+        ttft_content: float | None = None
+        saw_content = False
+        saw_reasoning = False
         usage: dict = {}
         async with client.stream("POST", url, json=payload) as resp:
             resp.raise_for_status()
@@ -164,14 +178,33 @@ async def one_request(client: httpx.AsyncClient, url: str, model: str, req: dict
                     usage = chunk["usage"]
                 for choice in chunk.get("choices") or []:
                     delta = choice.get("delta") or {}
-                    if (delta.get("content") or delta.get("tool_calls")) and ttft is None:
-                        ttft = time.perf_counter() - start
+                    if not delta:
+                        continue
+                    now = time.perf_counter() - start
+                    # reasoning_content is output too. Ignoring it made LFM2.5
+                    # report TTFT == latency and a decode rate of zero, because
+                    # no content delta ever arrived.
+                    if delta.get("reasoning_content"):
+                        saw_reasoning = True
+                        if ttft is None:
+                            ttft = now
+                    if delta.get("content") or delta.get("tool_calls"):
+                        saw_content = True
+                        if ttft is None:
+                            ttft = now
+                        if ttft_content is None:
+                            ttft_content = now
         latency = time.perf_counter() - start
+    details = usage.get("prompt_tokens_details") or {}
     return Sample(
         ttft_s=ttft if ttft is not None else latency,
         latency_s=latency,
         prompt_tokens=int(usage.get("prompt_tokens") or 0),
         output_tokens=int(usage.get("completion_tokens") or 0),
+        cached_tokens=int(details.get("cached_tokens") or 0),
+        saw_content=saw_content,
+        saw_reasoning=saw_reasoning,
+        ttft_content_s=ttft_content,
     )
 
 
@@ -196,8 +229,9 @@ def pct(values: list[float], p: float) -> float:
 
 
 async def run_cell(server: LlamaServer, model: str, corpus: list[dict], concurrency: int,
-                   repeats: int = 3, warmup: int = 2) -> dict:
+                   repeats: int = 3, warmup: int = 2, temperature: float = 0.0) -> dict:
     url = f"{server.cfg.base_url}/v1/chat/completions"
+    max_tokens = int(corpus[0].get("max_tokens") or 0) if corpus else 0
     sem = asyncio.Semaphore(concurrency)
     limits = httpx.Limits(max_connections=concurrency * 2, max_keepalive_connections=concurrency)
     resources: list[tuple[float, int]] = []
@@ -210,13 +244,14 @@ async def run_cell(server: LlamaServer, model: str, corpus: list[dict], concurre
         watcher = asyncio.create_task(thermal.watch(stop))
         # Warm-up absorbs page faults and the prompt cache; it is never scored.
         await asyncio.gather(
-            *(one_request(client, url, model, corpus[i % len(corpus)], sem) for i in range(warmup))
+            *(one_request(client, url, model, corpus[i % len(corpus)], sem, temperature)
+              for i in range(warmup))
         )
         samples: list[Sample] = []
         start = time.perf_counter()
         for _ in range(repeats):
             samples += await asyncio.gather(
-                *(one_request(client, url, model, req, sem) for req in corpus)
+                *(one_request(client, url, model, req, sem, temperature) for req in corpus)
             )
         wall = time.perf_counter() - start
         stop.set()
@@ -225,16 +260,28 @@ async def run_cell(server: LlamaServer, model: str, corpus: list[dict], concurre
     cfg = server.cfg
     out_tokens = sum(s.output_tokens for s in samples)
     prompt_tokens = sum(s.prompt_tokens for s in samples)
+    cached_tokens = sum(s.cached_tokens for s in samples)
     decode = [s.decode_tok_s for s in samples if s.decode_tok_s]
     cpu = [c for c, _ in resources] or [0.0]
     rss = [r for _, r in resources] or [0]
+    content_requests = sum(1 for s in samples if s.saw_content)
     return {
         "model": model,
         "slots": cfg.slots,
         "threads": cfg.threads,
         "ctx_total": cfg.ctx_total,
         "concurrency": concurrency,
+        "temperature": temperature,
         "requests": len(samples),
+        # A cell that produced no content was not measuring the workload at all.
+        "content_requests": content_requests,
+        "reasoning_only_requests": sum(
+            1 for s in samples if s.saw_reasoning and not s.saw_content),
+        "truncated_requests": sum(
+            1 for s in samples if max_tokens and s.output_tokens >= max_tokens),
+        "cached_fraction": round(cached_tokens / prompt_tokens, 3) if prompt_tokens else 0.0,
+        "ttft_content_p50_s": round(pct(
+            [s.ttft_content_s for s in samples if s.ttft_content_s is not None], 0.50), 3),
         "wall_s": round(wall, 2),
         "output_tok_s": round(out_tokens / wall, 2) if wall else 0.0,
         "prompt_tok_s": round(prompt_tokens / wall, 2) if wall else 0.0,

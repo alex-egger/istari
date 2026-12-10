@@ -21,6 +21,11 @@ import psutil
 
 HOT_C = 95.0        # laptop APUs start shedding clocks around here
 CLOCK_DROP = 0.85   # end/start ratio below this means we lost the boost
+# An idle core boosts to ~5.1 GHz and settles near 3.6 GHz under sustained
+# load. That is boost decay, not throttling, and comparing the first raw sample
+# against the last flagged the first cell of every model in the sweep for the
+# wrong reason. Samples from the opening seconds are ignored for the ratio.
+SETTLE_S = 5.0
 
 
 def _cpufreq_khz() -> list[int]:
@@ -126,7 +131,9 @@ class ThermalMonitor:
     def report(self) -> dict:
         if not self.samples:
             self.sample()
-        start, end = self.samples[0], self.samples[-1]
+        t0 = self.samples[0].at
+        settled = [s for s in self.samples if s.at - t0 >= SETTLE_S] or self.samples
+        start, end = settled[0], settled[-1]
         per_sample_max = [s.max_clock for s in self.samples if s.clocks_mhz]
         temps = [t for s in self.samples for t in s.temps_c.values()]
 
