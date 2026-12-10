@@ -3,7 +3,7 @@
 Local-first ReAct agents on llama.cpp, with a benchmark that measures the
 machine they run on. v0.1.
 
-Two pieces that constrain each other:
+Three commands, and the measurements that constrain them:
 
 - **bench** measures what this machine can serve: which weights fit, which
   models actually call tools, how throughput scales with slots, threads and
@@ -12,6 +12,9 @@ Two pieces that constrain each other:
   measurements justify. It reads a repository, reports through a typed
   artifact, and has that artifact checked by a validator that does not trust
   the model. It never writes, runs commands, or touches the network.
+- **build** is the same loop with a charter that permits change. It works in a
+  git worktree of its own, and its account of what it changed is checked
+  against what git sees before anything is committed or merged.
 
 Local is the default and needs no key. OpenAI and Anthropic are wired to the
 same code path, but they have not been exercised against the live APIs from
@@ -21,9 +24,11 @@ this repo.
 
 | exists | not yet |
 |---|---|
-| weight fetch, hardware fit, tool-calling gate, throughput and topology sweeps, ranking | the swarm: scheduler, worktrees, merge queue (contracts only) |
+| weight fetch, hardware fit, tool-calling gate, throughput and topology sweeps, ranking | the scheduler: one shared server for N agents (contract only) |
 | one ReAct agent over a local repository, with a deterministic validator | long-running agents that survive a growing transcript |
-| 144 tests, CI on 3.13 and 3.14, ruff clean | the textual TUI and the Django app |
+| a builder that changes a repository in its own worktree, checked against git and merged on a verdict | the textual TUI and the Django app |
+| worktrees, an append-only journal, and a merge queue that never moves your branch | a re-run of the tests after each merge |
+| 190 tests, CI on 3.13 and 3.14, ruff and ty clean | |
 
 ## Install
 
@@ -90,6 +95,33 @@ verdict: PASS
 `--steps` sets the tool-call budget and `--ctx-per-slot` the context per
 slot; both defaults come from the measurements above.
 
+## Change a repository
+
+```
+istari build "make tests/test_calc.py pass by changing src/calc.py" --root . \
+    --test-cmd "python3 -m pytest -q"
+```
+
+The agent gets a git worktree of its own on a new branch, reads and writes files
+there, and reports through a typed artifact. Then the harness decides:
+
+- the artifact's `files_changed` is compared with what git actually sees, so a
+  report that overstates or understates the diff fails;
+- `--test-cmd`, if given, runs once in the worktree. The model never runs a
+  command and never chooses one;
+- only a passing verdict is committed, and only a committed branch is queued.
+
+A real run on this machine, occ-4b against a two-file repository with a
+failing test: it read the test, read the module, made one edit, re-read it, and
+reported `files_changed: ["calc.py"]`. All eight checks passed, the harness
+committed, and the queue integrated it into a scratch branch. `main` did not
+move.
+
+The merge queue integrates into a scratch branch in its own worktree and prints
+its name. Your checkout and `main` are never moved: merging the integration
+branch stays your decision. A run that fails leaves its worktree in place so you
+can read what the agent did.
+
 ## How the agent is built
 
 - `langchain.agents.create_agent` with `system_prompt` set to our charter, so
@@ -117,7 +149,12 @@ is ever read from source.
 
 ```
 uv run pytest -q
+uv run ruff check src tests
+uv run ty check src tests
 ```
+
+`ty` type-checks against Python 3.13, the oldest version this package supports,
+so the result does not depend on which interpreter happens to be active.
 
 The benchmark suite runs against a fake llama-server whose timings are known, so
 it asserts the harness reports what the server did rather than what the client
@@ -126,7 +163,14 @@ scripted model.
 
 ## Known limits
 
-- The swarm, the TUI and the Django app are not built.
+- The scheduler, the TUI and the Django app are not built. Worktrees, the
+  journal and the merge queue are.
+- Nothing re-runs the tests after a merge, so two changes that each pass can
+  still fail together. `--test-cmd` checks the agent's worktree, not the result.
+- A builder agent may change any file in its worktree. The charter, the diff
+  check and the test command are the only limits on it.
+- Build records and journals are gitignored: they contain file contents from
+  the run.
 - A long task will exhaust the slot. The run stops as `context_exhausted`
   instead of failing obscurely, but nothing trims or summarises the transcript
   yet; raise `--ctx-per-slot` for longer work.
@@ -143,5 +187,7 @@ scripted model.
 
 From the original brief: agent swarm architecture, deterministic validation of
 agent tasks (done), long-running agents that finish long abstract tasks without
-drift, git worktrees for N-agent concurrency, psutil-driven scaling to N local
-agents, and two front ends - a textual TUI and a Django app.
+drift, git worktrees for N-agent concurrency (done), psutil-driven scaling to N
+local agents, and two front ends - a textual TUI and a Django app.
+
+Deferred items, each with what would make it worth building: [BACKLOG.md](BACKLOG.md).

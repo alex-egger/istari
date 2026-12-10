@@ -5,7 +5,8 @@ slots and twelve threads: the concurrency that matters is four agents sharing
 a model, not four models. Worktrees are what let those four agents touch one
 checkout without stepping on each other.
 
-Contracts only: nothing here is implemented yet.
+Worktrees live in <repo>/.worktrees by default, which is gitignored. An agent's
+root is its own worktree, so the tools it is given cannot see the others.
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from .git import GitError, git, ref_exists
 
 
 class Worktree(BaseModel):
@@ -28,16 +31,41 @@ class Worktree(BaseModel):
 class WorktreePool:
     """Creates and removes the worktrees one run needs."""
 
-    def __init__(self, repo: Path) -> None:
-        self.repo = Path(repo)
+    def __init__(self, repo: Path, base: Path | None = None) -> None:
+        self.repo = Path(repo).resolve()
+        self.base = Path(base).resolve() if base is not None else self.repo / ".worktrees"
 
-    async def acquire(self, agent: str, branch: str) -> Worktree:
-        """Add a worktree for one agent.
+    async def acquire(self, agent: str, branch: str, *, base_ref: str = "HEAD") -> Worktree:
+        """Add a worktree for one agent, on a new branch.
 
-        Refuses a branch that already exists, rather than sharing it.
+        Refuses a branch that already exists rather than sharing it, and refuses
+        a path that is already there rather than adopting somebody else's
+        checkout. Both refusals are cheap; both mistakes are expensive.
         """
-        raise NotImplementedError("worktree acquisition is not implemented yet")
+        if not agent or Path(agent).name != agent or agent in {".", ".."}:
+            raise ValueError(f"agent name {agent!r} is not a single directory name")
+        if await ref_exists(self.repo, f"refs/heads/{branch}"):
+            raise ValueError(f"branch {branch!r} already exists; refusing to share it")
+        path = self.base / agent
+        if path.exists():
+            raise ValueError(f"{path} already exists; refusing to reuse a worktree")
+        self.base.mkdir(parents=True, exist_ok=True)
+        await git("worktree", "add", "-b", branch, str(path), base_ref, cwd=self.repo)
+        return Worktree(agent=agent, branch=branch, path=path)
 
-    async def release(self, worktree: Worktree) -> None:
-        """Remove a worktree once its branch is merged or abandoned."""
-        raise NotImplementedError("worktree release is not implemented yet")
+    async def release(self, worktree: Worktree, *, force: bool = False) -> None:
+        """Remove a worktree once its branch is merged or abandoned.
+
+        The branch survives: the worktree is scratch space, the branch is the
+        record. A worktree with uncommitted changes is refused unless force is
+        set, so abandoning an agent's work is a decision rather than a default.
+        """
+        args = ["worktree", "remove", str(worktree.path)]
+        if force:
+            args.append("--force")
+        try:
+            await git(*args, cwd=self.repo)
+        except GitError as exc:
+            raise GitError(args, exc.returncode,
+                           f"{exc.stderr.strip()} (pass force=True to discard the changes)"
+                           ) from exc

@@ -25,7 +25,7 @@ from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, ConfigDict, Field
 
 SKIP_DIRS: Final[frozenset[str]] = frozenset(
-    {".git", ".venv", "weights", "__pycache__", "node_modules", ".pytest_cache"}
+    {".git", ".venv", "weights", ".worktrees", "__pycache__", "node_modules", ".pytest_cache"}
 )
 # Sized against an 8192-token slot, measured: six 8 KB reads plus the
 # transcript asked for 8480 tokens and llama-server refused the request. Tool
@@ -87,9 +87,6 @@ class SearchResult(BaseModel):
     matches: list[SearchMatch]
 
 
-type ToolPayload = ListDirResult | ReadFileResult | SearchResult | ToolFailure
-
-
 def resolve_in_root(root: Path, raw: str) -> Path:
     """Absolute path inside root, or ValueError. Never returns a path outside."""
     root = Path(root).resolve()
@@ -100,13 +97,18 @@ def resolve_in_root(root: Path, raw: str) -> Path:
     return candidate
 
 
-def _dump(payload: ToolPayload) -> str:
-    """Every tool returns JSON text: a string is what every provider accepts."""
+def dump_payload(payload: BaseModel) -> str:
+    """Every tool returns JSON text: a string is what every provider accepts.
+
+    Typed as BaseModel rather than as the union of read-tool payloads: the write
+    tools' payloads live in another module, and importing them here to widen the
+    union would be circular.
+    """
     return payload.model_dump_json()
 
 
-def _fail(message: str) -> str:
-    return _dump(ToolFailure(error=message))
+def fail_payload(message: str) -> str:
+    return dump_payload(ToolFailure(error=message))
 
 
 def _entries(target: Path) -> list[DirEntry]:
@@ -158,11 +160,11 @@ def repo_tools(root: Path) -> list[BaseTool]:
         try:
             target = resolve_in_root(root, path)
             if not target.is_dir():
-                return _fail(f"not a directory: {path!r}")
+                return fail_payload(f"not a directory: {path!r}")
             entries = await asyncio.to_thread(_entries, target)
-            return _dump(ListDirResult(path=path, entries=entries))
+            return dump_payload(ListDirResult(path=path, entries=entries))
         except (ValueError, OSError) as exc:
-            return _fail(str(exc))
+            return fail_payload(str(exc))
 
     @tool
     async def read_file(
@@ -174,12 +176,12 @@ def repo_tools(root: Path) -> list[BaseTool]:
         try:
             target = resolve_in_root(root, path)
             if not target.is_file():
-                return _fail(f"not a file: {path!r}")
+                return fail_payload(f"not a file: {path!r}")
             raw, truncated = await asyncio.to_thread(_read, target, max_bytes)
-            return _dump(ReadFileResult(path=path, size_bytes=len(raw), truncated=truncated,
+            return dump_payload(ReadFileResult(path=path, size_bytes=len(raw), truncated=truncated,
                                         content=raw.decode("utf-8", "replace")))
         except (ValueError, OSError) as exc:
-            return _fail(str(exc))
+            return fail_payload(str(exc))
 
     @tool
     async def search(
@@ -190,12 +192,12 @@ def repo_tools(root: Path) -> list[BaseTool]:
         try:
             compiled = re.compile(pattern)
         except re.error as exc:
-            return _fail(f"invalid regular expression: {exc}")
+            return fail_payload(f"invalid regular expression: {exc}")
         try:
             base = resolve_in_root(root, path)
         except ValueError as exc:
-            return _fail(str(exc))
+            return fail_payload(str(exc))
         matches = await asyncio.to_thread(_search, base, root, compiled, MAX_SEARCH_MATCHES)
-        return _dump(SearchResult(pattern=pattern, matches=matches))
+        return dump_payload(SearchResult(pattern=pattern, matches=matches))
 
     return [list_dir, read_file, search]

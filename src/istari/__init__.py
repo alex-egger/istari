@@ -14,6 +14,7 @@ USAGE = """usage: istari <command> [options]
 commands:
   bench    measure this machine: fetch weights, verify tool calling, sweep throughput
   agent    ask a ReAct agent a question about a local repository
+  build    let an agent change a repository in its own worktree, and merge on a verdict
 
 Run 'istari <command> --help' for the options of one command."""
 
@@ -33,6 +34,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from istari.agent.__main__ import main as agent_main
 
         return agent_main(rest)
+    if command == "build":
+        from istari.builder.__main__ import main as build_main
+
+        return build_main(rest)
 
     print(f"unknown command {command!r}\n\n{USAGE}", file=sys.stderr)
     return 2

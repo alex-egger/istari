@@ -17,3 +17,7 @@ bench-results/*.log
 
 # Local environment; .env.example is committed instead
 .env
+
+# Agent worktrees, and the build logs that carry file contents from a run
+.worktrees/
+bench-results/build-*.jsonl

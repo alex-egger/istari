@@ -1,20 +1,27 @@
-"""The ReAct agent: langchain's harness, our charter, our validator.
+"""The ReAct loop: langchain's harness, our charter, our validator.
 
 The loop binds tools natively rather than parsing Thought/Action text. That is
 not a style preference: the gate measured native tool calling on occ-4b at
 3/3, and the older text-ReAct format is a different capability that a small
 model often does worse, with parse errors cascading into the next step.
 
-The report is a tool call too. ToolStrategy binds the Artifact schema as one
+The report is a tool call too. ToolStrategy binds the artifact schema as one
 more tool, so the same native capability that reads a file also produces the
 answer, and the answer arrives as a validated pydantic instance instead of
 prose that has to be parsed.
+
+run_loop is the body both agents share: the investigator passes the read-only
+charter and the Artifact schema, the builder passes a charter that permits
+change and the ChangeArtifact schema. Everything else - the budget, the
+recursion backstop, the fallback report, the stop reasons - is identical, and
+it should be: a second copy of this loop is a second set of bugs.
 """
 
 from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
@@ -26,6 +33,7 @@ from langchain_core.messages import AnyMessage, BaseMessage, HumanMessage, Syste
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphRecursionError
 from langgraph.graph.state import CompiledStateGraph
+from pydantic import BaseModel
 
 from istari.tools.repo import repo_tools
 
@@ -35,6 +43,7 @@ from .schema import (
     AnswerStep,
     Artifact,
     StepRecord,
+    StopReason,
     ToolCallRecord,
     ToolCallStep,
     ToolResultStep,
@@ -50,6 +59,16 @@ CONTEXT_MARKERS: Final[tuple[str, ...]] = (
     "exceeds the available context size",
     "context length",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class LoopResult:
+    """What one loop produced, before it is shaped into a run record."""
+
+    steps: list[StepRecord]
+    artifact: BaseModel | None
+    stopped: StopReason
+    error: str | None
 
 
 def _is_context_overflow(exc: BaseException) -> bool:
@@ -74,9 +93,10 @@ def describe(message: BaseMessage) -> StepRecord | None:
     return None
 
 
-def build_agent(model: BaseChatModel, tools: Sequence[BaseTool], *,
-                max_tool_calls: int = DEFAULT_MAX_STEPS) -> CompiledStateGraph:
-    """The harness: our charter, native tool calling, a budget, a typed report.
+def build_loop_agent(model: BaseChatModel, tools: Sequence[BaseTool], *, charter: str,
+                     schema: type[BaseModel],
+                     max_tool_calls: int = DEFAULT_MAX_STEPS) -> CompiledStateGraph:
+    """One agent: a charter, native tool calling, a budget, a typed report.
 
     The budget is exact: max_tool_calls tool calls, then the loop ends. If the
     report call is the one that exceeds it, the harness still parses it before
@@ -86,36 +106,46 @@ def build_agent(model: BaseChatModel, tools: Sequence[BaseTool], *,
     return create_agent(
         model,
         list(tools),
-        system_prompt=CHARTER,
-        response_format=ToolStrategy(Artifact),
+        system_prompt=charter,
+        response_format=ToolStrategy(schema),
         middleware=[ToolCallLimitMiddleware(run_limit=max_tool_calls, exit_behavior="end")],
     )
 
 
-async def _report(model: BaseChatModel, transcript: Sequence[BaseMessage]) -> Artifact | None:
+def build_agent(model: BaseChatModel, tools: Sequence[BaseTool], *,
+                max_tool_calls: int = DEFAULT_MAX_STEPS) -> CompiledStateGraph:
+    """The read-only investigator's harness."""
+    return build_loop_agent(model, tools, charter=CHARTER, schema=Artifact,
+                            max_tool_calls=max_tool_calls)
+
+
+async def _report(model: BaseChatModel, transcript: Sequence[BaseMessage], *,
+                  charter: str, schema: type[BaseModel], instruction: str) -> BaseModel | None:
     """Ask the model for the artifact over the transcript it already has.
 
     Same schema, same validator: the fallback cannot produce a weaker answer
     than the loop would have. Failures propagate; the caller classifies them.
     """
     history = [m for m in transcript if getattr(m, "type", "") != "system"]
-    reporter = model.with_structured_output(Artifact, method="function_calling")
+    reporter = model.with_structured_output(schema, method="function_calling")
     artifact = await reporter.ainvoke([
-        SystemMessage(content=CHARTER + REPORT_INSTRUCTION),
+        SystemMessage(content=charter + instruction),
         *history,
     ])
-    return artifact if isinstance(artifact, Artifact) else None
+    return artifact if isinstance(artifact, schema) else None
 
 
-async def run_agent(model: BaseChatModel, task: str, root: Path, *,
-                    max_steps: int = DEFAULT_MAX_STEPS,
-                    on_step: StepSink | None = None) -> AgentRun:
-    """Investigate, then report. The report is structured; the investigation is not."""
-    run = AgentRun(task=task)
-    agent = build_agent(model, repo_tools(root), max_tool_calls=max_steps)
+async def run_loop(model: BaseChatModel, task: str, *, tools: Sequence[BaseTool], charter: str,
+                   schema: type[BaseModel], instruction: str = REPORT_INSTRUCTION,
+                   max_tool_calls: int = DEFAULT_MAX_STEPS,
+                   on_step: StepSink | None = None) -> LoopResult:
+    """Run one loop until it reports, runs out of budget, or fails."""
+    agent = build_loop_agent(model, tools, charter=charter, schema=schema,
+                             max_tool_calls=max_tool_calls)
 
+    steps: list[StepRecord] = []
     transcript: list[AnyMessage] = []
-    structured: Artifact | None = None
+    structured: BaseModel | None = None
     seen = 0
     exhausted = False
 
@@ -128,17 +158,17 @@ async def run_agent(model: BaseChatModel, task: str, root: Path, *,
             # one, so a budget of N calls plus the report call is 3N + 2. The
             # extra 8 is headroom; a loop that never calls a tool hits it and is
             # reported as max_steps rather than running forever.
-            config={"recursion_limit": 3 * max_steps + 8},
+            config={"recursion_limit": 3 * max_tool_calls + 8},
         ):
             transcript = list(state.get("messages") or [])
             candidate = state.get("structured_response")
-            if isinstance(candidate, Artifact):
+            if isinstance(candidate, schema):
                 structured = candidate
             for message in transcript[seen:]:
                 record = describe(message)
                 if record is None:
                     continue
-                run.steps.append(record)
+                steps.append(record)
                 if on_step is not None:
                     result = on_step(record)
                     if inspect.isawaitable(result):
@@ -147,21 +177,31 @@ async def run_agent(model: BaseChatModel, task: str, root: Path, *,
     except GraphRecursionError:
         exhausted = True
     except Exception as exc:  # noqa: BLE001 - a transport failure is not a capability verdict
-        run.stopped = "context_exhausted" if _is_context_overflow(exc) else "error"
-        run.error = f"{type(exc).__name__}: {exc}"
-        return run
+        return LoopResult(steps=steps, artifact=None,
+                          stopped="context_exhausted" if _is_context_overflow(exc) else "error",
+                          error=f"{type(exc).__name__}: {exc}")
 
     if structured is None:
         try:
-            structured = await _report(model, transcript)
+            structured = await _report(model, transcript, charter=charter, schema=schema,
+                                       instruction=instruction)
         except Exception as exc:  # noqa: BLE001 - the report must never mask the run
-            run.stopped = "context_exhausted" if _is_context_overflow(exc) else "error"
-            run.error = f"structured output failed: {type(exc).__name__}: {exc}"
-            return run
+            return LoopResult(steps=steps, artifact=None,
+                              stopped="context_exhausted" if _is_context_overflow(exc) else "error",
+                              error=f"structured output failed: {type(exc).__name__}: {exc}")
 
-    run.artifact = structured
     if structured is not None:
-        run.stopped = "answered"
-    else:
-        run.stopped = "max_steps" if exhausted else "unstructured"
-    return run
+        return LoopResult(steps=steps, artifact=structured, stopped="answered", error=None)
+    return LoopResult(steps=steps, artifact=None,
+                      stopped="max_steps" if exhausted else "unstructured", error=None)
+
+
+async def run_agent(model: BaseChatModel, task: str, root: Path, *,
+                    max_steps: int = DEFAULT_MAX_STEPS,
+                    on_step: StepSink | None = None) -> AgentRun:
+    """Investigate, then report. The report is structured; the investigation is not."""
+    result = await run_loop(model, task, tools=repo_tools(root), charter=CHARTER,
+                            schema=Artifact, max_tool_calls=max_steps, on_step=on_step)
+    artifact = result.artifact if isinstance(result.artifact, Artifact) else None
+    return AgentRun(task=task, steps=result.steps, artifact=artifact,
+                    stopped=result.stopped, error=result.error)

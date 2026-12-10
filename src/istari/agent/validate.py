@@ -40,17 +40,14 @@ class Verdict(BaseModel):
     findings: list[Finding] = Field(default_factory=list)
 
 
-def validate_artifact(artifact: Artifact | Mapping[str, Any] | None, root: Path) -> Verdict:
-    """Check an artifact against the filesystem.
+def validate_fields(data: Mapping[str, Any], root: Path, *,
+                    paths_field: str = "files_touched") -> list[Finding]:
+    """The checks that need only the artifact's fields and the filesystem.
 
-    Synchronous on purpose: this is a handful of stat calls, and a validator
-    that can be interleaved with the thing it judges is harder to trust.
+    The investigator cites the paths it read and the builder cites the paths it
+    changed, so the field name is a parameter rather than a second copy of these
+    checks.
     """
-    if artifact is None:
-        return Verdict(passed=False, findings=[
-            Finding(name="produced", passed=False, detail="no structured artifact was returned")])
-
-    data: Mapping[str, Any] = artifact.model_dump() if isinstance(artifact, Artifact) else artifact
     findings: list[Finding] = [
         Finding(name="produced", passed=True, detail="structured artifact returned")]
 
@@ -67,15 +64,15 @@ def validate_artifact(artifact: Artifact | Mapping[str, Any] | None, root: Path)
     findings.append(Finding(name="confidence_in_range", passed=in_range,
                             detail=f"confidence={confidence}"))
 
-    touched = data.get("files_touched")
-    if not isinstance(touched, list):
+    paths = data.get(paths_field)
+    if not isinstance(paths, list):
         findings.append(Finding(name="files_exist", passed=False,
-                                detail="files_touched is not a list"))
-        return Verdict(passed=all(f.passed for f in findings), findings=findings)
+                                detail=f"{paths_field} is not a list"))
+        return findings
 
     missing: list[str] = []
     escaping: list[str] = []
-    for raw in touched:
+    for raw in paths:
         if not isinstance(raw, str):
             missing.append(repr(raw))
             continue
@@ -88,7 +85,22 @@ def validate_artifact(artifact: Artifact | Mapping[str, Any] | None, root: Path)
             missing.append(raw)
 
     findings.append(Finding(name="files_exist", passed=not missing,
-                            detail=f"not found: {missing}" if missing else f"{len(touched)} paths exist"))
+                            detail=f"not found: {missing}" if missing else f"{len(paths)} paths exist"))
     findings.append(Finding(name="paths_inside_root", passed=not escaping,
                             detail=f"escape the root: {escaping}" if escaping else "no path escapes"))
+    return findings
+
+
+def validate_artifact(artifact: Artifact | Mapping[str, Any] | None, root: Path) -> Verdict:
+    """Check an artifact against the filesystem.
+
+    Synchronous on purpose: this is a handful of stat calls, and a validator
+    that can be interleaved with the thing it judges is harder to trust.
+    """
+    if artifact is None:
+        return Verdict(passed=False, findings=[
+            Finding(name="produced", passed=False, detail="no structured artifact was returned")])
+
+    data: Mapping[str, Any] = artifact.model_dump() if isinstance(artifact, Artifact) else artifact
+    findings = validate_fields(data, root)
     return Verdict(passed=all(f.passed for f in findings), findings=findings)
