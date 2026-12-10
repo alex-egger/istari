@@ -1,0 +1,220 @@
+"""run_cell end to end, against a server whose timings are known.
+
+Every throughput number this project has acted on came out of run_cell, and
+until now nothing exercised it. These tests assert the harness reports what the
+server did rather than what the client hoped for.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from fake_llama import FakeLlama
+from istari.bench import bench as bench_mod
+from istari.bench import cli as cli_mod
+from istari.bench import toolcall
+
+MODEL = "qwen3.5-4b"
+PREFILL_S = 0.05
+TOK_S = 500.0
+TOKENS = 40
+# One request costs prefill plus decode; the fake holds both exactly.
+REQUEST_S = PREFILL_S + TOKENS / TOK_S
+
+
+def corpus(n: int = 4, max_tokens: int = TOKENS) -> list[dict]:
+    return bench_mod.build_corpus(n=n, max_tokens=max_tokens)
+
+
+def measure(server: FakeLlama, *, concurrency: int = 1, n: int = 4,
+            repeats: int = 1, warmup: int = 0) -> dict:
+    with server:
+        return asyncio.run(bench_mod.run_cell(server, MODEL, corpus(n), concurrency,
+                                              repeats=repeats, warmup=warmup))
+
+
+# ---------- throughput is ground truth ----------
+
+def test_single_stream_throughput_matches_the_fake():
+    out = measure(FakeLlama(slots=1, tok_s=TOK_S, prefill_s=PREFILL_S))
+    expected = TOKENS / REQUEST_S
+    assert out["requests"] == 4
+    assert out["output_tok_s"] == pytest.approx(expected, rel=0.25)
+    # Aggregate throughput spans prefill as well as decode. A number that
+    # looked like the decode rate would be flattering every model equally.
+    assert out["output_tok_s"] < TOK_S
+
+
+def test_decode_rate_is_per_stream_and_output_rate_is_aggregate():
+    parallel = measure(FakeLlama(slots=4, tok_s=TOK_S, prefill_s=PREFILL_S), concurrency=4)
+    serial = measure(FakeLlama(slots=4, tok_s=TOK_S, prefill_s=PREFILL_S), concurrency=1)
+
+    # decode_tok_s_p50 is one stream's rate. The fake holds it at tok_s however
+    # many streams are in flight; a real server's per-stream rate falls under
+    # contention, which is exactly why it must never be read as the machine's
+    # throughput.
+    assert parallel["decode_tok_s_p50"] == pytest.approx(TOK_S, rel=0.3)
+    assert serial["decode_tok_s_p50"] == pytest.approx(TOK_S, rel=0.3)
+
+    # output_tok_s is the aggregate and spans prefill, so it sits below a single
+    # stream's decode rate when serial and above it when parallel.
+    assert serial["output_tok_s"] < serial["decode_tok_s_p50"]
+    assert parallel["output_tok_s"] > parallel["decode_tok_s_p50"]
+
+
+# ---------- where queueing lands ----------
+
+def test_ttft_excludes_client_side_queue_wait():
+    # Four requests, one at a time. one_request starts its clock inside the
+    # semaphore, so the wait for a slot must not appear in TTFT; if it did, the
+    # last request would report roughly three prefills of latency.
+    out = measure(FakeLlama(slots=1, prefill_s=PREFILL_S), concurrency=1, n=4)
+    assert out["wall_s"] > 3 * REQUEST_S * 0.8, "the cell really did serialise"
+    assert out["ttft_p50_s"] < 0.12
+    assert out["ttft_p95_s"] < 0.15
+
+
+def test_ttft_includes_server_side_queueing():
+    # The complement of the test above: four in flight against one slot, the
+    # queue is the server's and the clock is already running. This is what makes
+    # TTFT meaningful for sizing a swarm.
+    out = measure(FakeLlama(slots=1, prefill_s=PREFILL_S), concurrency=4, n=4)
+    assert out["ttft_p50_s"] > 2 * PREFILL_S
+
+
+def test_client_concurrency_cannot_inflate_a_single_slot_server():
+    serial = measure(FakeLlama(slots=1, tok_s=TOK_S), concurrency=1)
+    queued = measure(FakeLlama(slots=1, tok_s=TOK_S), concurrency=4)
+    parallel = measure(FakeLlama(slots=4, tok_s=TOK_S), concurrency=4)
+
+    assert queued["output_tok_s"] == pytest.approx(serial["output_tok_s"], rel=0.35)
+    assert parallel["output_tok_s"] > 2.5 * serial["output_tok_s"]
+
+
+# ---------- what gets scored ----------
+
+def test_warmup_requests_are_not_scored():
+    server = FakeLlama(slots=4, tok_s=TOK_S)
+    out = measure(server, concurrency=2, n=2, warmup=3)
+    assert len(server.requests) == 3 + 2
+    assert out["requests"] == 2
+    implied_tokens = out["output_tok_s"] * out["wall_s"]
+    assert implied_tokens == pytest.approx(2 * TOKENS, rel=0.15)
+
+
+def test_repeats_score_the_whole_corpus_each_pass():
+    server = FakeLlama(slots=4, tok_s=TOK_S)
+    out = measure(server, concurrency=2, n=2, repeats=3)
+    assert len(server.requests) == 6
+    assert out["requests"] == 6
+
+
+def test_missing_usage_block_silently_zeroes_every_rate():
+    # Characterisation, not endorsement: a server that omits the usage block is
+    # indistinguishable from a model that generated nothing. run_cell returns
+    # 0.0 rather than failing, so a broken server reads as a slow model.
+    out = measure(FakeLlama(slots=1, emit_usage=False))
+    assert out["requests"] == 4
+    assert out["output_tok_s"] == 0.0
+    assert out["decode_tok_s_p50"] == 0.0
+
+
+# ---------- what gets sent ----------
+
+def test_request_payload_carries_the_agent_contract():
+    server = FakeLlama(slots=1)
+    with server:
+        asyncio.run(bench_mod.run_cell(server, MODEL, corpus(1), 1, repeats=1, warmup=0))
+    sent = server.requests[0]
+    assert sent["model"] == MODEL
+    assert sent["stream"] is True
+    assert sent["stream_options"] == {"include_usage": True}
+    assert sent["response_format"]["type"] == "json_schema"
+    assert sent["chat_template_kwargs"] == {"enable_thinking": False}
+    assert sent["max_tokens"] == TOKENS
+
+
+def test_cell_records_the_config_it_measured():
+    out = measure(FakeLlama(slots=2, threads=8, ctx_per_slot=2048, rss_gb=6.0))
+    assert (out["slots"], out["threads"], out["ctx_total"]) == (2, 8, 4096)
+    assert out["server_rss_gb"] == 6.0
+    assert "throttled" in out["telemetry"]
+
+
+def test_tail_latency_is_never_below_the_median():
+    out = measure(FakeLlama(slots=4, prefill_s=PREFILL_S), concurrency=4)
+    assert out["ttft_p95_s"] >= out["ttft_p50_s"]
+    assert out["latency_p95_s"] >= out["ttft_p95_s"]
+
+
+# ---------- cmd_bench ----------
+
+def test_cmd_bench_writes_one_row_per_cell(monkeypatch, tmp_path, capsys):
+    fake = FakeLlama(slots=1, tok_s=TOK_S)
+    monkeypatch.setattr(cli_mod.fetch_mod, "resolve", lambda *a, **kw: Path("/tmp/m.gguf"))
+    monkeypatch.setattr(cli_mod.bench_mod, "server_for", lambda *a, **kw: fake)
+    monkeypatch.setattr(cli_mod, "RESULTS", tmp_path)
+
+    args = argparse.Namespace(model=MODEL, slots="1", concurrency="1,2", threads=12,
+                              kv_quant="f16", flash_attn=None, ctx_per_slot=4096,
+                              requests=2, repeats=1, warmup=0, no_shared_prefix=False)
+    assert cli_mod.cmd_bench(args) == 0
+
+    rows = [json.loads(line) for line in (tmp_path / f"{MODEL}.jsonl").read_text().splitlines()]
+    assert [r["concurrency"] for r in rows] == [1, 2]
+    for row in rows:
+        assert row["shared_prefix"] is True
+        assert row["slots"] == 1
+        assert "telemetry" in row and "at" in row
+    assert "out tok/s" in capsys.readouterr().out
+
+
+# ---------- cmd_verify ----------
+
+def _verify_args(**kw) -> argparse.Namespace:
+    base = dict(model=MODEL, slots=1, threads=12, ctx=4096, kv_quant="f16",
+                flash_attn=None, repeats=2, threshold=0.8)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def _wire_verify(monkeypatch, tmp_path, fake: FakeLlama) -> None:
+    monkeypatch.setattr(cli_mod.fetch_mod, "resolve", lambda *a, **kw: Path("/tmp/m.gguf"))
+    monkeypatch.setattr(cli_mod.bench_mod, "server_for", lambda *a, **kw: fake)
+    monkeypatch.setattr(cli_mod, "RESULTS", tmp_path)
+
+
+def test_cmd_verify_passes_and_records_its_config(monkeypatch, tmp_path):
+    _wire_verify(monkeypatch, tmp_path, FakeLlama(slots=1, tool_mode="sane"))
+    assert cli_mod.cmd_verify(_verify_args()) == 0
+
+    written = json.loads((tmp_path / f"verify-{MODEL}-np1.json").read_text())
+    assert written["verdict"] == "pass"
+    # A verdict without its config is not a verdict: the 35B MoE passed under
+    # one server config and scored 0/3 under another.
+    assert (written["slots"], written["threads"], written["kv_quant"]) == (1, 12, "f16")
+    assert written["flash_attn"] is None
+    assert {c["name"] for c in written["checks"]} == {
+        "template", "single", "multi_turn", "irrelevance"}
+
+
+def test_cmd_verify_fails_a_model_that_calls_tools_unprompted(monkeypatch, tmp_path):
+    _wire_verify(monkeypatch, tmp_path, FakeLlama(slots=1, tool_mode="always_call"))
+    assert cli_mod.cmd_verify(_verify_args()) == 1
+    written = json.loads((tmp_path / f"verify-{MODEL}-np1.json").read_text())
+    assert written["verdict"] == "fail"
+
+
+def test_cmd_verify_is_inconclusive_when_the_server_errors(monkeypatch, tmp_path):
+    _wire_verify(monkeypatch, tmp_path, FakeLlama(slots=1, fail_status=500))
+    # Skip the retry backoff; the transport failure is the thing under test.
+    monkeypatch.setattr(toolcall, "time", SimpleNamespace(sleep=lambda _s: None))
+    assert cli_mod.cmd_verify(_verify_args()) == 2
+    written = json.loads((tmp_path / f"verify-{MODEL}-np1.json").read_text())
+    assert written["verdict"] == "inconclusive"

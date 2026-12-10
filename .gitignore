@@ -1,0 +1,16 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Downloaded model weights (provenance lives in weights/manifest.json)
+weights/
+
+# llama-server logs from benchmark cells; the .jsonl results are worth keeping
+bench-results/*.log
