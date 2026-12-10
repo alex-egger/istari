@@ -1,0 +1,85 @@
+"""Chat-model construction for the three providers istari supports.
+
+Local is the default and needs no key: llama-server speaks the OpenAI API, so
+one client covers both it and the hosted service. Keys are read from the
+environment, never from source, which is what .env.example documents.
+
+The config is a frozen pydantic model and the key is a SecretStr, so a
+ProviderConfig can be logged or serialised without leaking a credential.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any, Final, Literal
+
+from langchain_core.language_models import BaseChatModel
+from pydantic import BaseModel, ConfigDict, SecretStr
+
+type Provider = Literal["local", "openai", "anthropic"]
+PROVIDERS: Final[tuple[Provider, ...]] = ("local", "openai", "anthropic")
+
+DEFAULT_LOCAL_BASE_URL: Final[str] = "http://127.0.0.1:8080/v1"
+DEFAULT_LOCAL_MODEL: Final[str] = "occ-4b"
+LOCAL_PLACEHOLDER_KEY: Final[str] = "not-needed"
+
+
+class ProviderConfig(BaseModel):
+    """Which endpoint and which model to talk to."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider: Provider
+    model: str
+    base_url: str | None = None
+    api_key: SecretStr | None = None
+
+
+def resolve_config(provider: str | None = None, model: str | None = None,
+                   base_url: str | None = None) -> ProviderConfig:
+    """Arguments first, then the environment, then the local defaults."""
+    chosen = (provider or os.environ.get("ISTARI_PROVIDER") or "local").lower()
+    if chosen not in PROVIDERS:
+        raise ValueError(f"unknown provider {chosen!r}; expected one of {PROVIDERS}")
+
+    if chosen == "local":
+        return ProviderConfig(
+            provider="local",
+            model=model or os.environ.get("ISTARI_LOCAL_MODEL") or DEFAULT_LOCAL_MODEL,
+            base_url=base_url or os.environ.get("ISTARI_LOCAL_BASE_URL") or DEFAULT_LOCAL_BASE_URL,
+            api_key=SecretStr(LOCAL_PLACEHOLDER_KEY),
+        )
+
+    env_key = "OPENAI_API_KEY" if chosen == "openai" else "ANTHROPIC_API_KEY"
+    env_model = "OPENAI_MODEL" if chosen == "openai" else "ANTHROPIC_MODEL"
+    key = os.environ.get(env_key)
+    if not key:
+        raise ValueError(f"{env_key} is not set; see .env.example")
+    name = model or os.environ.get(env_model)
+    if not name:
+        raise ValueError(f"no model given and {env_model} is not set; see .env.example")
+    return ProviderConfig(provider=chosen, model=name, base_url=base_url, api_key=SecretStr(key))
+
+
+def build_model(config: ProviderConfig, *, temperature: float = 0.0,
+                max_tokens: int = 1024) -> BaseChatModel:
+    """A chat model for this provider. No network call happens here."""
+    api_key = config.api_key.get_secret_value() if config.api_key is not None else None
+
+    if config.provider == "anthropic":
+        from langchain_anthropic import ChatAnthropic
+
+        return ChatAnthropic(model=config.model, api_key=api_key,
+                             temperature=temperature, max_tokens=max_tokens)
+
+    from langchain_openai import ChatOpenAI
+
+    kwargs: dict[str, Any] = {"model": config.model, "api_key": api_key,
+                              "temperature": temperature, "max_tokens": max_tokens}
+    if config.base_url:
+        kwargs["base_url"] = config.base_url
+    if config.provider == "local":
+        # llama.cpp-specific. Hosted OpenAI rejects unknown body fields, so this
+        # is attached only when we are talking to a local endpoint.
+        kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+    return ChatOpenAI(**kwargs)

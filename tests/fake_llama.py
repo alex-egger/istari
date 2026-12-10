@@ -21,6 +21,7 @@ import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Self
 
 import httpx
 
@@ -47,7 +48,7 @@ class _Handler(BaseHTTPRequestHandler):
         return
 
     @property
-    def fake(self) -> "FakeLlama":
+    def fake(self) -> FakeLlama:
         return self.server.fake  # type: ignore[attr-defined]
 
     # ---------- plumbing ----------
@@ -153,7 +154,7 @@ class FakeLlama:
 
     # ---------- LlamaServer surface ----------
 
-    def __enter__(self) -> "FakeLlama":
+    def __enter__(self) -> Self:
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
         return self

@@ -13,7 +13,6 @@ import pytest
 from istari.bench import bench as bench_mod
 from istari.bench import cli as cli_mod
 
-
 # ---------- pct ----------
 
 def test_pct_of_empty_is_zero():

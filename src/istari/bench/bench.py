@@ -273,6 +273,10 @@ async def run_cell(server: LlamaServer, model: str, corpus: list[dict], concurre
         "concurrency": concurrency,
         "temperature": temperature,
         "requests": len(samples),
+        # Raw totals, so several cells can be aggregated without dividing back
+        # out of a rounded rate.
+        "output_tokens": out_tokens,
+        "prompt_tokens": prompt_tokens,
         # A cell that produced no content was not measuring the workload at all.
         "content_requests": content_requests,
         "reasoning_only_requests": sum(
@@ -317,6 +321,56 @@ def llama_bench(model: Path, prompt: int = 2048, gen: int = 512,
             row["threads_requested"] = t
             rows.append(row)
     return rows
+
+
+def parse_topology(spec: str) -> tuple[int, int, int | None]:
+    """'2x2' -> 2 instances of 2 slots; '2x2@12' also pins threads per instance."""
+    threads: int | None = None
+    if "@" in spec:
+        spec, _, raw = spec.partition("@")
+        threads = int(raw)
+    instances, _, slots = spec.lower().partition("x")
+    return int(instances), int(slots), threads
+
+
+async def run_topology(servers: list[LlamaServer], model: str, corpus: list[dict],
+                       concurrency: int, repeats: int = 1, warmup: int = 1,
+                       temperature: float = 0.0) -> dict:
+    """Run one cell per server, concurrently, and aggregate.
+
+    The question this answers is whether a second instance adds throughput or
+    merely splits the same cores. Comparing instances at equal *total*
+    concurrency is what isolates the partitioning from the load level.
+    """
+    cells = await asyncio.gather(*(
+        run_cell(server, model, corpus, concurrency, repeats=repeats,
+                 warmup=warmup, temperature=temperature)
+        for server in servers
+    ))
+    wall = max((c["wall_s"] for c in cells), default=0.0)
+    out_tokens = sum(c["output_tokens"] for c in cells)
+    requests = sum(c["requests"] for c in cells)
+    return {
+        "model": model,
+        "instances": len(servers),
+        "slots_per_instance": cells[0]["slots"] if cells else 0,
+        "threads_per_instance": cells[0]["threads"] if cells else 0,
+        "concurrency_per_instance": concurrency,
+        "total_concurrency": concurrency * len(servers),
+        "wall_s": round(wall, 2),
+        "output_tokens": out_tokens,
+        "output_tok_s": round(out_tokens / wall, 2) if wall else 0.0,
+        "completed_per_min": round(requests / wall * 60, 2) if wall else 0.0,
+        # Worst instance, because that is what an agent waiting on the swarm
+        # actually experiences.
+        "ttft_p50_s": round(max((c["ttft_p50_s"] for c in cells), default=0.0), 3),
+        "ttft_p95_s": round(max((c["ttft_p95_s"] for c in cells), default=0.0), 3),
+        "rss_total_gb": round(sum(c["server_rss_gb"] for c in cells), 2),
+        "content_requests": sum(c["content_requests"] for c in cells),
+        "reasoning_only_requests": sum(c["reasoning_only_requests"] for c in cells),
+        "truncated_requests": sum(c["truncated_requests"] for c in cells),
+        "cells": cells,
+    }
 
 
 def server_for(model_path: Path, slots: int, threads: int, ctx_per_slot: int,

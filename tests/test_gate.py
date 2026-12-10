@@ -95,7 +95,7 @@ def weather_call(city="Lisbon", name="get_weather", arguments=None):
     return {"choices": [{"message": {"tool_calls": [
         {"id": "call_1", "function": {
             "name": name,
-            "arguments": arguments if arguments is not None else '{"city": "%s"}' % city,
+            "arguments": arguments if arguments is not None else f'{{"city": "{city}"}}',
         }}]}}]}
 
 

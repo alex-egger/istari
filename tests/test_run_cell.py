@@ -10,12 +10,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from fake_llama import FakeLlama
+
 from istari.bench import bench as bench_mod
 from istari.bench import cli as cli_mod
 from istari.bench import toolcall
@@ -178,8 +179,8 @@ def test_cmd_bench_writes_one_row_per_cell(monkeypatch, tmp_path, capsys):
 # ---------- cmd_verify ----------
 
 def _verify_args(**kw) -> argparse.Namespace:
-    base = dict(model=MODEL, slots=1, threads=12, ctx=4096, kv_quant="f16",
-                flash_attn=None, repeats=2, threshold=0.8)
+    base = {"model": MODEL, "slots": 1, "threads": 12, "ctx": 4096, "kv_quant": "f16",
+            "flash_attn": None, "repeats": 2, "threshold": 0.8}
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -242,6 +243,63 @@ def test_truncated_requests_are_counted():
     # The corpus asks for max_tokens=TOKENS and the fake emits exactly that.
     out = measure(FakeLlama(slots=1), n=2)
     assert out["truncated_requests"] == 2
+
+
+# ---------- multi-instance ----------
+
+def test_parse_topology():
+    assert bench_mod.parse_topology("1x4") == (1, 4, None)
+    assert bench_mod.parse_topology("2x2@12") == (2, 2, 12)
+
+
+def test_run_topology_aggregates_across_instances():
+    servers = [FakeLlama(slots=2, tok_s=TOK_S) for _ in range(2)]
+    with ExitStack() as stack:
+        for server in servers:
+            stack.enter_context(server)
+        row = asyncio.run(bench_mod.run_topology(servers, MODEL, corpus(2), 2,
+                                                 repeats=1, warmup=0))
+    assert row["instances"] == 2
+    assert row["total_concurrency"] == 4
+    # 2 instances x 2 requests x TOKENS each.
+    assert row["output_tokens"] == 4 * TOKENS
+    assert row["output_tok_s"] == pytest.approx(row["output_tokens"] / row["wall_s"], rel=0.01)
+    assert row["rss_total_gb"] == 8.0, "RSS must sum, not average"
+    assert row["content_requests"] == 4
+
+
+def test_run_topology_reports_the_worst_instance_ttft():
+    fast = FakeLlama(slots=1, prefill_s=0.01)
+    slow = FakeLlama(slots=1, prefill_s=0.20)
+    with ExitStack() as stack:
+        for server in (fast, slow):
+            stack.enter_context(server)
+        row = asyncio.run(bench_mod.run_topology([fast, slow], MODEL, corpus(1), 1,
+                                                 repeats=1, warmup=0))
+    assert row["ttft_p50_s"] > 0.15, "an agent waits on the slowest instance"
+
+
+def test_cmd_scale_writes_one_row_per_topology(monkeypatch, tmp_path, capsys):
+    def factory(path, **kw):
+        return FakeLlama(slots=kw["slots"], threads=kw["threads"], tok_s=TOK_S)
+
+    monkeypatch.setattr(cli_mod.fetch_mod, "resolve", lambda *a, **kw: Path("/tmp/m.gguf"))
+    monkeypatch.setattr(cli_mod.bench_mod, "server_for", factory)
+    monkeypatch.setattr(cli_mod, "RESULTS", tmp_path)
+    monkeypatch.setattr(cli_mod, "psutil", SimpleNamespace(cpu_count=lambda logical=True: 12))
+
+    args = argparse.Namespace(model=MODEL, topology="1x2,2x1", concurrency=2,
+                              ctx_per_slot=4096, kv_quant="f16", flash_attn=None,
+                              requests=2, repeats=1, warmup=0, no_shared_prefix=False)
+    assert cli_mod.cmd_scale(args) == 0
+
+    rows = [json.loads(line)
+            for line in (tmp_path / f"{MODEL}-scale.jsonl").read_text().splitlines()]
+    assert [r["topology"] for r in rows] == ["1x2", "2x1"]
+    assert [r["instances"] for r in rows] == [1, 2]
+    # Threads split with the instances: 12 cores over 1 and 2 instances.
+    assert [r["threads_per_instance"] for r in rows] == [12, 6]
+    assert "out tok/s" in capsys.readouterr().out
 
 
 def test_payload_pins_temperature():

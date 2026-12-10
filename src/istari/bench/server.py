@@ -11,6 +11,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Self
 
 import httpx
 import psutil
@@ -75,7 +76,7 @@ class LlamaServer:
         self.proc: subprocess.Popen | None = None
         self._log = None
 
-    def __enter__(self) -> "LlamaServer":
+    def __enter__(self) -> Self:
         self.start()
         return self
 

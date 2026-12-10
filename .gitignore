@@ -14,3 +14,6 @@ weights/
 
 # llama-server logs from benchmark cells; the .jsonl results are worth keeping
 bench-results/*.log
+
+# Local environment; .env.example is committed instead
+.env

@@ -17,7 +17,6 @@ import pytest
 from istari.bench import cli as cli_mod
 from istari.bench import fit
 
-
 # ---------- a synthetic GGUF ----------
 
 def _encode(type_id: int, value) -> bytes:
@@ -72,9 +71,10 @@ def pairs(*, arch: str = "llama", layers: int = 32, heads: int = 32,
 
 
 def hardware(**kw) -> fit.Hardware:
-    base = dict(cpu_brand="test cpu", physical_cores=12, logical_cores=24,
-                ram_total_gb=62.0, ram_available_gb=46.0, disk_free_gb=2000.0,
-                gpu="none", gpu_vram_gb=None, thermal_sensors=13, clock_source="cpufreq")
+    base = {"cpu_brand": "test cpu", "physical_cores": 12, "logical_cores": 24,
+            "ram_total_gb": 62.0, "ram_available_gb": 46.0, "disk_free_gb": 2000.0,
+            "gpu": "none", "gpu_vram_gb": None, "thermal_sensors": 13,
+            "clock_source": "cpufreq"}
     base.update(kw)
     return fit.Hardware(**base)
 

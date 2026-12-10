@@ -136,7 +136,7 @@ def kv_bytes_per_token(meta: dict, kv_quant: str = "f16") -> float:
 
     arch = meta.get("general.architecture")
     if not isinstance(arch, str):
-        raise ValueError("GGUF metadata has no general.architecture")
+        raise ValueError("GGUF metadata has no general.architecture")  # noqa: TRY004 - bad value, not bad type
     layers = _ints(meta.get(f"{arch}.block_count"))
     heads = _ints(meta.get(f"{arch}.attention.head_count"))
     embed = _ints(meta.get(f"{arch}.embedding_length"))
@@ -187,7 +187,7 @@ def _detect_gpu() -> tuple[str, float | None]:
         try:
             out = subprocess.run(
                 ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, timeout=10, check=False,
             )
             if out.returncode == 0 and out.stdout.strip():
                 vram = round(int(out.stdout.splitlines()[0].strip()) / 1024, 1)
@@ -290,8 +290,8 @@ def plan_for(model: str, path: Path, hw: Hardware, *, ctx_per_slot: int = 4096,
     budget = hw.ram_available_gb * (1 - headroom)
 
     rationale = [
-        f"threads={hw.physical_cores} physical cores: 24 logical CPUs collapsed "
-        "generation ~13x (19.5 -> 1.48 tok/s)",
+        (f"threads={hw.physical_cores} physical cores: 24 logical CPUs collapsed "
+         "generation ~13x (19.5 -> 1.48 tok/s)"),
         f"slots={wanted} from {CORES_PER_SLOT} cores per slot (extrapolated)",
     ]
     warnings: list[str] = []

@@ -6,10 +6,12 @@ import argparse
 import asyncio
 import json
 import time
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 
 import orjson
+import psutil
 
 from . import bench as bench_mod
 from . import fetch as fetch_mod
@@ -184,6 +186,52 @@ def cmd_fit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_scale(args: argparse.Namespace) -> int:
+    """Compare one wide server against several narrow ones at equal load."""
+    path = fetch_mod.resolve(args.model)
+    corpus = bench_mod.build_corpus(n=args.requests, shared_prefix=not args.no_shared_prefix)
+    cores = psutil.cpu_count(logical=False) or 12
+    out = _results(f"{args.model}-scale.jsonl")
+
+    header = (f"{'topology':<10} {'inst':>4} {'slots':>5} {'thr':>4} {'conc':>5} "
+              f"{'out tok/s':>10} {'req/min':>8} {'ttft p50':>9} {'rss GB':>7}")
+    print(header, flush=True)
+    print("-" * len(header), flush=True)
+
+    for spec in [s.strip() for s in args.topology.split(",") if s.strip()]:
+        instances, slots, pinned = bench_mod.parse_topology(spec)
+        # Splitting threads is the point: N instances at the full core count
+        # oversubscribe the box and each one starves the others.
+        threads = pinned or max(1, cores // instances)
+        conc = max(1, args.concurrency // instances)
+        warmup = slots if args.warmup is None else args.warmup
+
+        with ExitStack() as stack:
+            servers = [
+                stack.enter_context(bench_mod.server_for(
+                    path, slots=slots, threads=threads, ctx_per_slot=args.ctx_per_slot,
+                    kv_quant=args.kv_quant, flash_attn=args.flash_attn,
+                    log_path=_results(f"{args.model}-scale-{spec}.server.log"),
+                ))
+                for _ in range(instances)
+            ]
+            row = asyncio.run(bench_mod.run_topology(
+                servers, args.model, corpus, conc,
+                repeats=args.repeats, warmup=warmup,
+            ))
+        row["topology"] = spec
+        row["at"] = time.time()
+        with out.open("ab") as fh:
+            fh.write(orjson.dumps(row) + b"\n")
+        print(f"{spec:<10} {row['instances']:>4} {row['slots_per_instance']:>5} "
+              f"{row['threads_per_instance']:>4} {row['total_concurrency']:>5} "
+              f"{row['output_tok_s']:>10.1f} {row['completed_per_min']:>8.1f} "
+              f"{row['ttft_p50_s']:>9.2f} {row['rss_total_gb']:>7.1f}", flush=True)
+
+    print(f"\nappended to {out}")
+    return 0
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     hw = fit_mod.probe(weights_dir())
     paths: dict[str, Path] = {}
@@ -252,6 +300,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ctx", type=int, default=4096, help="context per slot")
     p.add_argument("--json", action="store_true", help="also write bench-results/fit.json")
     p.set_defaults(func=cmd_fit)
+
+    p = sub.add_parser("scale", help="one wide server vs several narrow ones")
+    p.add_argument("--model", required=True, choices=sorted(MODELS))
+    p.add_argument("--topology", default=["1x4", "2x2", "4x1"],
+                   help="comma-separated NxS specs; '2x2@12' pins threads per instance")
+    p.add_argument("--concurrency", type=int, default=4,
+                   help="TOTAL in-flight requests, split evenly across instances")
+    p.add_argument("--ctx-per-slot", type=int, default=4096)
+    p.add_argument("--kv-quant", default="f16")
+    p.add_argument("--flash-attn", default=None, choices=["on", "off", "auto"])
+    p.add_argument("--requests", type=int, default=4)
+    p.add_argument("--repeats", type=int, default=1)
+    p.add_argument("--warmup", type=int, default=None,
+                   help="defaults to slots per instance, so every slot is warm")
+    p.add_argument("--no-shared-prefix", action="store_true")
+    p.set_defaults(func=cmd_scale)
 
     p = sub.add_parser("report", help="rank models for this machine from bench-results")
     p.set_defaults(func=cmd_report)

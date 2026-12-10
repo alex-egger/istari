@@ -1,0 +1,94 @@
+"""Deterministic validation of an agent artifact.
+
+The model proposes; this decides. Every check is a fact about the filesystem or
+a fact about the JSON, which is what makes the verdict reproducible. A model
+that hallucinates a path fails here instead of being quietly believed.
+
+Parsing is not validating: pydantic guarantees the shape, and none of that says
+the cited file exists.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from istari.tools.repo import resolve_in_root
+
+from .schema import Artifact
+
+
+class Finding(BaseModel):
+    """One check, and what it saw."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str
+    passed: bool
+    detail: str
+
+
+class Verdict(BaseModel):
+    """The whole verdict; passed is true only when every finding passed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    passed: bool
+    findings: list[Finding] = Field(default_factory=list)
+
+
+def validate_artifact(artifact: Artifact | Mapping[str, Any] | None, root: Path) -> Verdict:
+    """Check an artifact against the filesystem.
+
+    Synchronous on purpose: this is a handful of stat calls, and a validator
+    that can be interleaved with the thing it judges is harder to trust.
+    """
+    if artifact is None:
+        return Verdict(passed=False, findings=[
+            Finding(name="produced", passed=False, detail="no structured artifact was returned")])
+
+    data: Mapping[str, Any] = artifact.model_dump() if isinstance(artifact, Artifact) else artifact
+    findings: list[Finding] = [
+        Finding(name="produced", passed=True, detail="structured artifact returned")]
+
+    summary = data.get("summary")
+    findings.append(Finding(
+        name="summary_nonempty",
+        passed=isinstance(summary, str) and bool(summary.strip()),
+        detail=f"{len(summary.strip())} characters" if isinstance(summary, str) else "not a string",
+    ))
+
+    confidence = data.get("confidence")
+    in_range = (isinstance(confidence, (int, float)) and not isinstance(confidence, bool)
+                and 0.0 <= float(confidence) <= 1.0)
+    findings.append(Finding(name="confidence_in_range", passed=in_range,
+                            detail=f"confidence={confidence}"))
+
+    touched = data.get("files_touched")
+    if not isinstance(touched, list):
+        findings.append(Finding(name="files_exist", passed=False,
+                                detail="files_touched is not a list"))
+        return Verdict(passed=all(f.passed for f in findings), findings=findings)
+
+    missing: list[str] = []
+    escaping: list[str] = []
+    for raw in touched:
+        if not isinstance(raw, str):
+            missing.append(repr(raw))
+            continue
+        try:
+            path = resolve_in_root(root, raw)
+        except ValueError:
+            escaping.append(raw)
+            continue
+        if not path.exists():
+            missing.append(raw)
+
+    findings.append(Finding(name="files_exist", passed=not missing,
+                            detail=f"not found: {missing}" if missing else f"{len(touched)} paths exist"))
+    findings.append(Finding(name="paths_inside_root", passed=not escaping,
+                            detail=f"escape the root: {escaping}" if escaping else "no path escapes"))
+    return Verdict(passed=all(f.passed for f in findings), findings=findings)

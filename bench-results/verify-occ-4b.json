@@ -1,0 +1,42 @@
+{
+  "model": "occ-4b",
+  "path": "/home/seneca/istari/weights/occ-4b/OCC-4B-Q4_K_M.gguf",
+  "verdict": "pass",
+  "repeats": 3,
+  "threshold": 0.8,
+  "checks": [
+    {
+      "name": "template",
+      "passed": true,
+      "detail": "chat_template_caps.supports_tool_calls=True",
+      "error": false,
+      "attempts": 1,
+      "successes": 1
+    },
+    {
+      "name": "single",
+      "passed": true,
+      "detail": "3/3 ok",
+      "error": false,
+      "attempts": 3,
+      "successes": 3
+    },
+    {
+      "name": "multi_turn",
+      "passed": true,
+      "detail": "3/3 ok",
+      "error": false,
+      "attempts": 3,
+      "successes": 3
+    },
+    {
+      "name": "irrelevance",
+      "passed": true,
+      "detail": "3/3 ok",
+      "error": false,
+      "attempts": 3,
+      "successes": 3
+    }
+  ],
+  "at": 1796879755.9782677
+}

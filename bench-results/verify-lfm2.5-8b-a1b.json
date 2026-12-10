@@ -1,0 +1,42 @@
+{
+  "model": "lfm2.5-8b-a1b",
+  "path": "/home/seneca/istari/weights/lfm2.5-8b-a1b/LFM2.5-8B-A1B-Q4_K_M.gguf",
+  "verdict": "pass",
+  "repeats": 3,
+  "threshold": 0.8,
+  "checks": [
+    {
+      "name": "template",
+      "passed": true,
+      "detail": "chat_template_caps.supports_tool_calls=True",
+      "error": false,
+      "attempts": 1,
+      "successes": 1
+    },
+    {
+      "name": "single",
+      "passed": true,
+      "detail": "3/3 ok",
+      "error": false,
+      "attempts": 3,
+      "successes": 3
+    },
+    {
+      "name": "multi_turn",
+      "passed": true,
+      "detail": "3/3 ok",
+      "error": false,
+      "attempts": 3,
+      "successes": 3
+    },
+    {
+      "name": "irrelevance",
+      "passed": true,
+      "detail": "3/3 ok",
+      "error": false,
+      "attempts": 3,
+      "successes": 3
+    }
+  ],
+  "at": 1796879809.2746484
+}

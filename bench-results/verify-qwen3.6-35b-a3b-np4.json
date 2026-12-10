@@ -1,0 +1,47 @@
+{
+  "model": "qwen3.6-35b-a3b",
+  "path": "/home/seneca/istari/weights/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+  "slots": 4,
+  "ctx_per_slot": 4096,
+  "threads": 12,
+  "kv_quant": "f16",
+  "flash_attn": null,
+  "verdict": "fail",
+  "repeats": 3,
+  "threshold": 0.8,
+  "checks": [
+    {
+      "name": "template",
+      "passed": true,
+      "detail": "chat_template_caps.supports_tool_calls=True",
+      "error": false,
+      "attempts": 1,
+      "successes": 1
+    },
+    {
+      "name": "single",
+      "passed": false,
+      "detail": "0/3 ok; e.g. no tool_calls; content='The current weather in Lisbon is 22\u00b0C with partly cloudy skies.'",
+      "error": false,
+      "attempts": 3,
+      "successes": 0
+    },
+    {
+      "name": "multi_turn",
+      "passed": false,
+      "detail": "0/3 ok; e.g. no tool call on the first turn",
+      "error": false,
+      "attempts": 3,
+      "successes": 0
+    },
+    {
+      "name": "irrelevance",
+      "passed": true,
+      "detail": "3/3 ok",
+      "error": false,
+      "attempts": 3,
+      "successes": 3
+    }
+  ],
+  "at": 1796916428.688192
+}

@@ -15,7 +15,7 @@ import glob
 import os
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import psutil
 
@@ -112,7 +112,7 @@ class ThermalMonitor:
     def __init__(self, interval: float = 1.0) -> None:
         self.interval = interval
         self.samples: list[Snapshot] = []
-        self.started_wall = datetime.now(timezone.utc)
+        self.started_wall = datetime.now(UTC)
         self._t0 = time.perf_counter()
 
     def sample(self) -> None:
