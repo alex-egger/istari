@@ -74,11 +74,19 @@ def test_decode_rate_is_per_stream_and_output_rate_is_aggregate():
 def test_ttft_excludes_client_side_queue_wait():
     # Four requests, one at a time. one_request starts its clock inside the
     # semaphore, so the wait for a slot must not appear in TTFT; if it did, the
-    # last request would report roughly three prefills of latency.
-    out = measure(FakeLlama(slots=1, prefill_s=PREFILL_S), concurrency=1, n=4)
-    assert out["wall_s"] > 3 * REQUEST_S * 0.8, "the cell really did serialise"
-    assert out["ttft_p50_s"] < 0.12
-    assert out["ttft_p95_s"] < 0.15
+    # last request would report roughly four prefills of latency.
+    #
+    # The prefill is 0.25s here, not the module's 0.05s. The claim is about
+    # ordering, and at 0.05s one scheduling hiccup on a busy runner pushed p95
+    # past the threshold - this test failed once on 3.13 and passed on a re-run.
+    # Leaked queue wait would put p50 near 2.5 prefills and p95 near 4, so
+    # bounds of 2 and 2.5 still separate the cases with room for jitter.
+    prefill = 0.25
+    request_s = prefill + TOKENS / TOK_S
+    out = measure(FakeLlama(slots=1, prefill_s=prefill), concurrency=1, n=4)
+    assert out["wall_s"] > 3 * request_s * 0.8, "the cell really did serialise"
+    assert out["ttft_p50_s"] < 2 * prefill
+    assert out["ttft_p95_s"] < 2.5 * prefill
 
 
 def test_ttft_includes_server_side_queueing():

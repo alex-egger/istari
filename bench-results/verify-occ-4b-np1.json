@@ -1,6 +1,6 @@
 {
   "model": "occ-4b",
-  "path": "/home/seneca/istari/weights/occ-4b/OCC-4B-Q4_K_M.gguf",
+  "path": "weights/occ-4b/OCC-4B-Q4_K_M.gguf",
   "slots": 1,
   "ctx_per_slot": 4096,
   "threads": 12,

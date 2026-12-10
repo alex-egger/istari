@@ -1,6 +1,6 @@
 {
   "model": "qwen3.5-4b",
-  "path": "/home/seneca/istari/weights/qwen3.5-4b/Qwen3.5-4B-Q4_K_M.gguf",
+  "path": "weights/qwen3.5-4b/Qwen3.5-4B-Q4_K_M.gguf",
   "slots": 4,
   "ctx_per_slot": 4096,
   "threads": 12,

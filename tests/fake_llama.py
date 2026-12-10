@@ -10,7 +10,9 @@ a missing usage block reading as zero throughput) all live in that glue.
 Every timing here is ground truth. tok_s is the per-stream decode rate the fake
 holds, prefill_s is the delay before the first content delta, and slots is how
 many streams it will serve at once. What the harness reports can therefore be
-checked against arithmetic instead of against itself.
+checked against arithmetic instead of against itself. Deltas are emitted
+against absolute deadlines, so the fake holds those rates whatever the
+scheduler does.
 """
 
 from __future__ import annotations
@@ -85,6 +87,13 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._json(json.dumps(self.fake.completion(payload)).encode())
 
+    @staticmethod
+    def _sleep_until(deadline: float) -> None:
+        """Sleep to an absolute deadline, so overshoot cannot accumulate."""
+        remaining = deadline - time.perf_counter()
+        if remaining > 0:
+            time.sleep(remaining)
+
     # ---------- the streaming path run_cell measures ----------
 
     def _stream(self, payload: dict) -> None:
@@ -98,14 +107,19 @@ class _Handler(BaseHTTPRequestHandler):
         tokens = int(payload.get("max_tokens") or self.fake.tokens)
         key = "reasoning_content" if self.fake.stream_mode == "reasoning" else "content"
         with self.fake.slot():  # models -np: past the slot count, streams queue
-            time.sleep(self.fake.prefill_s)
+            # Absolute deadlines, not relative sleeps: 40 sleeps of 2ms each
+            # accumulate scheduler overshoot and quietly inflate wall time,
+            # which is how a correct harness starts failing on a busy runner.
+            started = time.perf_counter()
+            self._sleep_until(started + self.fake.prefill_s)
             # An empty delta first, so TTFT is measured from real content.
             self.wfile.write(sse({"choices": [{"delta": {}}]}))
             self.wfile.flush()
-            for _ in range(tokens):
+            first = time.perf_counter()
+            for index in range(tokens):
+                self._sleep_until(first + (index + 1) / self.fake.tok_s)
                 self.wfile.write(sse({"choices": [{"delta": {key: "x"}}]}))
                 self.wfile.flush()
-                time.sleep(1.0 / self.fake.tok_s)
             if self.fake.emit_usage:
                 self.wfile.write(sse({"choices": [], "usage": {
                     "prompt_tokens": self.fake.prompt_tokens,

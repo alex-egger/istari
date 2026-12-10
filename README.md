@@ -9,8 +9,9 @@ Two pieces that constrain each other:
   models actually call tools, how throughput scales with slots, threads and
   concurrency, and whether one wide server beats several narrow ones.
 - **agent** is a langchain ReAct loop that runs on the configuration those
-  measurements justify, reports through a typed artifact, and has that artifact
-  checked by a validator that does not trust the model.
+  measurements justify. It reads a repository, reports through a typed
+  artifact, and has that artifact checked by a validator that does not trust
+  the model. It never writes, runs commands, or touches the network.
 
 Local is the default and needs no key. OpenAI and Anthropic are wired to the
 same code path, but they have not been exercised against the live APIs from
@@ -30,8 +31,10 @@ this repo.
 uv sync
 ```
 
-Python 3.13+. llama.cpp's `llama-server` must be on PATH (`llama-bench` too,
-for `istari bench raw`). Weights download into `weights/`, or
+Python 3.13+, and a recent llama.cpp build on PATH: the harness starts
+`llama-server` with `--metrics`, `--no-webui` and `-ctk/-ctv`, and
+`istari bench raw` needs `llama-bench`. Weights are not downloaded
+implicitly - run `istari bench fetch` first. They go to `weights/`, or
 `$ISTARI_WEIGHTS_DIR`.
 
 ## Measure
@@ -57,7 +60,7 @@ RAM, no discrete GPU) set the defaults:
 | six 8 KB reads overflow an 8192-token slot | a read defaults to 2 KB |
 
 `istari bench report` ranks occ-4b as the fastest usable model here, at 40.0
-out tok/s. Raw cells are in `bench-results/`.
+out tok/s. Raw cells are in `bench-results/`, with paths relative to the repo.
 
 ## Run an agent
 
@@ -66,7 +69,7 @@ istari agent "Which module defines the artifact contract?" --root .
 ```
 
 It starts its own llama-server unless you pass `--base-url`, prints each step
-as it happens, and ends with a verdict. A real run:
+as it happens, and ends with a verdict. A real run on this machine:
 
 ```
   tool_call: search({'pattern': 'class.*Artifact'})
@@ -83,6 +86,9 @@ stopped: answered
   PASS  paths_inside_root    no path escapes
 verdict: PASS
 ```
+
+`--steps` sets the tool-call budget and `--ctx-per-slot` the context per
+slot; both defaults come from the measurements above.
 
 ## How the agent is built
 
@@ -114,8 +120,9 @@ uv run pytest -q
 ```
 
 The benchmark suite runs against a fake llama-server whose timings are known, so
-it asserts the harness reports what the server did. The agent suite runs the
-real loop, tools and validator against a scripted model.
+it asserts the harness reports what the server did rather than what the client
+hoped for. The agent suite runs the real loop, tools and validator against a
+scripted model.
 
 ## Known limits
 

@@ -1,6 +1,6 @@
 {
   "model": "lfm2.5-8b-a1b",
-  "path": "/home/seneca/istari/weights/lfm2.5-8b-a1b/LFM2.5-8B-A1B-Q4_K_M.gguf",
+  "path": "weights/lfm2.5-8b-a1b/LFM2.5-8B-A1B-Q4_K_M.gguf",
   "slots": 1,
   "ctx_per_slot": 4096,
   "threads": 12,

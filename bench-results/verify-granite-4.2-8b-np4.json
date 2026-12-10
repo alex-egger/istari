@@ -1,6 +1,6 @@
 {
   "model": "granite-4.2-8b",
-  "path": "/home/seneca/istari/weights/granite-4.2-8b/granite-4.2-8b-Q4_K_M.gguf",
+  "path": "weights/granite-4.2-8b/granite-4.2-8b-Q4_K_M.gguf",
   "slots": 4,
   "ctx_per_slot": 4096,
   "threads": 12,

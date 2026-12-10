@@ -1,6 +1,6 @@
 {
   "model": "occ-4b",
-  "path": "/home/seneca/istari/weights/occ-4b/OCC-4B-Q4_K_M.gguf",
+  "path": "weights/occ-4b/OCC-4B-Q4_K_M.gguf",
   "verdict": "pass",
   "repeats": 3,
   "threshold": 0.8,
