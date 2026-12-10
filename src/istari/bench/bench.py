@@ -13,6 +13,7 @@ the real context assembler.
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import time
 from collections.abc import Sequence
@@ -20,7 +21,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
-import orjson
 import psutil
 
 from .server import LlamaServer, ServerConfig, ServerLike, free_port
@@ -174,7 +174,7 @@ async def one_request(client: httpx.AsyncClient, url: str, model: str, req: dict
                 data = line[6:].strip()
                 if data == "[DONE]":
                     break
-                chunk = orjson.loads(data)
+                chunk = json.loads(data)
                 if chunk.get("usage"):
                     usage = chunk["usage"]
                 for choice in chunk.get("choices") or []:
@@ -318,7 +318,7 @@ def llama_bench(model: Path, prompt: int = 2048, gen: int = 512,
         if flash_attn:
             argv += ["-fa", flash_attn]
         proc = subprocess.run(argv, capture_output=True, text=True, check=True)
-        for row in orjson.loads(proc.stdout):
+        for row in json.loads(proc.stdout):
             row["threads_requested"] = t
             rows.append(row)
     return rows

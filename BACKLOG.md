@@ -28,9 +28,9 @@ ranks engines on one workload - not a second benchmark.
 
 ## Already deferred
 
-- **Shared server and scheduler.** One 4-slot server for N agents, replacing one
-  server per `istari agent` process. The write path landed first; the
-  scheduler is still a contract.
+- **A swarm of builders.** The scheduler runs investigators. A task that
+  acquires a worktree, runs the builder in it and submits the branch to the
+  merge queue is the piece that turns the two halves into one swarm.
 - **Long runs.** The journal is in. The context strategy is not: a run past
   roughly six reads still ends `context_exhausted`. Checkpoint-restart (write
   a compact evidence summary, restart with the same charter plus that summary)

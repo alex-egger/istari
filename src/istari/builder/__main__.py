@@ -14,13 +14,8 @@ from pydantic import BaseModel, ConfigDict
 
 from istari.agent.provider import PROVIDERS, ProviderConfig, build_model, resolve_config
 from istari.agent.react import DEFAULT_MAX_STEPS
-from istari.agent.schema import (
-    AnswerStep,
-    StepRecord,
-    StopReason,
-    ToolCallStep,
-    ToolResultStep,
-)
+from istari.agent.schema import StepRecord, StopReason
+from istari.agent.trace import format_step, summarise_step
 from istari.agent.validate import Verdict
 from istari.bench import bench as bench_mod
 from istari.bench import fetch as fetch_mod
@@ -70,25 +65,7 @@ class BuildRecord(BaseModel):
 
 
 def _print_step(step: StepRecord) -> None:
-    match step:
-        case ToolCallStep(tools=calls):
-            print("  tool_call: " + ", ".join(f"{c.name}({c.args})" for c in calls), flush=True)
-        case ToolResultStep(name=name, content=content):
-            print(f"    -> {name}: {content[:120]}", flush=True)
-        case AnswerStep(content=content):
-            print(f"  answer: {content[:200]}", flush=True)
-
-
-def _detail(step: StepRecord) -> str:
-    """One journal line for a step: what happened, without the payload."""
-    match step:
-        case ToolCallStep(tools=calls):
-            return "tool_call: " + ", ".join(c.name for c in calls)
-        case ToolResultStep(name=name):
-            return f"result: {name}"
-        case AnswerStep(content=content):
-            return f"answer: {content[:MAX_DETAIL_CHARS]}"
-    return "step"
+    print(format_step(step), flush=True)
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:
@@ -144,7 +121,7 @@ async def _amain(argv: list[str] | None = None) -> int:
     async def sink(step: StepRecord) -> None:
         _print_step(step)
         await journal.append(JournalEntry(kind="step", agent=agent,
-                                          detail=_detail(step), at=time.time()))
+                                          detail=summarise_step(step), at=time.time()))
 
     server = None
     if weights is not None:

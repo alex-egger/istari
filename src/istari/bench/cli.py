@@ -10,7 +10,6 @@ from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 
-import orjson
 import psutil
 
 from . import bench as bench_mod
@@ -27,6 +26,17 @@ RESULTS = REPO_ROOT / "bench-results"
 def _results(name: str) -> Path:
     RESULTS.mkdir(parents=True, exist_ok=True)
     return RESULTS / name
+
+
+def _jsonl(obj: object) -> bytes:
+    """One compact JSON line, in the shape the existing result files use.
+
+    The standard library is the only JSON this project depends on: orjson has
+    unpatched critical vulnerabilities and its patched fork is temporary. The
+    separators and ensure_ascii keep appended lines comparable with the ones
+    already in bench-results.
+    """
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
 
 
 def cmd_fetch(args: argparse.Namespace) -> int:
@@ -99,7 +109,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 cell["shared_prefix"] = not args.no_shared_prefix
                 cell["at"] = time.time()
                 with out.open("ab") as fh:
-                    fh.write(orjson.dumps(cell) + b"\n")
+                    fh.write(_jsonl(cell))
                 tel = cell["telemetry"]
                 print(f"{cell['slots']:>5} {cell['concurrency']:>5} {cell['output_tok_s']:>10.1f} "
                       f"{cell['ttft_p50_s']:>9.2f} {cell['ttft_p95_s']:>9.2f} "
@@ -222,7 +232,7 @@ def cmd_scale(args: argparse.Namespace) -> int:
         row["topology"] = spec
         row["at"] = time.time()
         with out.open("ab") as fh:
-            fh.write(orjson.dumps(row) + b"\n")
+            fh.write(_jsonl(row))
         print(f"{spec:<10} {row['instances']:>4} {row['slots_per_instance']:>5} "
               f"{row['threads_per_instance']:>4} {row['total_concurrency']:>5} "
               f"{row['output_tok_s']:>10.1f} {row['completed_per_min']:>8.1f} "

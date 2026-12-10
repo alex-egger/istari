@@ -1,0 +1,219 @@
+"""The scheduler: admission, dispatch, the slot bound, and what came back.
+
+The runners here are fakes, because the property under test is the queue and
+the bound - not the model. The last test runs the real agent loop through the
+scheduler, so the two are known to fit together.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import pytest
+from fake_chat import ScriptedChatModel, artifact_call
+from langchain_core.messages import AIMessage
+
+from istari.agent.react import run_agent
+from istari.agent.validate import validate_artifact
+from istari.swarm import Journal, Outcome, Scheduler, Task, TaskResult, estimate_tokens
+
+
+def _task(index: int, root: Path, prompt: str = "what is this?") -> Task:
+    return Task(id=f"task-{index}", prompt=prompt, root=str(root))
+
+
+async def _answered(task: Task) -> Outcome:
+    return Outcome(state="answered", detail="verdict PASS")
+
+
+# ---------- admission ----------
+
+
+def test_the_estimate_is_conservative_and_monotonic() -> None:
+    assert estimate_tokens("") == 0
+    assert estimate_tokens("abcd") == 2, "four characters at 3.5 per token rounds up"
+    assert estimate_tokens("x" * 100) > estimate_tokens("x" * 50)
+
+
+def test_required_tokens_adds_the_charter_and_the_scratchpad() -> None:
+    scheduler = Scheduler(charter="x" * 35, scratchpad_tokens=100)
+
+    assert scheduler.required_tokens("y" * 35) == 10 + 10 + 100
+
+
+async def test_a_prompt_that_cannot_fit_a_slot_is_refused_up_front(tmp_path: Path) -> None:
+    scheduler = Scheduler(slots=1, ctx_per_slot=4096, scratchpad_tokens=2048)
+
+    with pytest.raises(ValueError, match="needs about"):
+        await scheduler.submit(_task(1, tmp_path, prompt="x" * 20_000))
+
+    assert await scheduler.next() is None, "a refused task must not reach the queue"
+
+
+async def test_submit_refuses_duplicates_strays_and_missing_roots(tmp_path: Path) -> None:
+    scheduler = Scheduler(slots=2)
+    await scheduler.submit(_task(1, tmp_path))
+
+    with pytest.raises(ValueError, match="already submitted"):
+        await scheduler.submit(_task(1, tmp_path))
+    with pytest.raises(ValueError, match="not pending"):
+        await scheduler.submit(Task(id="task-9", prompt="x", root=str(tmp_path),
+                                    state="running"))
+    with pytest.raises(ValueError, match="no directory"):
+        await scheduler.submit(Task(id="task-8", prompt="x", root=str(tmp_path / "nope")))
+
+
+# ---------- dispatch ----------
+
+
+async def test_a_task_is_handed_out_once_and_marked_running(tmp_path: Path) -> None:
+    scheduler = Scheduler(slots=2)
+    await scheduler.submit(_task(1, tmp_path))
+
+    first = await scheduler.next()
+    second = await scheduler.next()
+
+    assert first is not None and first.state == "running"
+    assert second is None, "a task must not be dispatched twice"
+
+
+async def test_finish_records_the_outcome(tmp_path: Path) -> None:
+    scheduler = Scheduler(slots=1)
+    await scheduler.submit(_task(1, tmp_path))
+    task = await scheduler.next()
+    assert task is not None
+
+    result = await scheduler.finish(task.id, Outcome(state="answered", detail="verdict PASS"))
+
+    assert result.task.state == "answered"
+    assert result.detail == "verdict PASS"
+    assert scheduler.results == [result]
+    with pytest.raises(ValueError, match="not running"):
+        await scheduler.finish(task.id, Outcome(state="failed"))
+
+
+async def test_run_never_exceeds_the_slot_count(tmp_path: Path) -> None:
+    scheduler = Scheduler(slots=2)
+    for index in range(5):
+        await scheduler.submit(_task(index, tmp_path))
+    in_flight = 0
+    peak = 0
+
+    async def runner(task: Task) -> Outcome:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0.01)  # hold the slot long enough for the next one to start
+        in_flight -= 1
+        return Outcome(state="answered")
+
+    results = await scheduler.run(runner)
+
+    assert peak == 2, "two slots means two agents in flight - not one, and not five"
+    assert [r.task.id for r in results] == [f"task-{i}" for i in range(5)], "submission order"
+    assert all(r.task.state == "answered" for r in results)
+
+
+async def test_one_agent_failing_does_not_stop_the_others(tmp_path: Path) -> None:
+    scheduler = Scheduler(slots=2)
+    for index in range(3):
+        await scheduler.submit(_task(index, tmp_path))
+
+    async def runner(task: Task) -> Outcome:
+        if task.id == "task-1":
+            raise RuntimeError("the model fell over")
+        return Outcome(state="answered")
+
+    results = await scheduler.run(runner)
+    states = {r.task.id: (r.task.state, r.detail) for r in results}
+
+    assert states["task-1"][0] == "failed"
+    assert "the model fell over" in states["task-1"][1]
+    assert states["task-0"][0] == "answered"
+    assert states["task-2"][0] == "answered"
+
+
+async def test_a_runner_may_report_failure_itself(tmp_path: Path) -> None:
+    scheduler = Scheduler(slots=1)
+    await scheduler.submit(_task(1, tmp_path))
+
+    async def runner(task: Task) -> Outcome:
+        return Outcome(state="failed", detail="verdict FAIL: files_exist")
+
+    (result,) = await scheduler.run(runner)
+
+    assert result.task.state == "failed"
+    assert "files_exist" in result.detail
+
+
+async def test_sinks_may_be_sync_or_async(tmp_path: Path) -> None:
+    scheduler = Scheduler(slots=1)
+    await scheduler.submit(_task(1, tmp_path))
+    started: list[str] = []
+    finished: list[str] = []
+
+    async def on_start(task: Task) -> None:
+        started.append(task.id)
+
+    def on_finish(result: TaskResult) -> None:
+        finished.append(result.task.id)
+
+    await scheduler.run(_answered, on_start=on_start, on_finish=on_finish)
+
+    assert started == ["task-1"]
+    assert finished == ["task-1"]
+
+
+async def test_the_scheduler_journals_what_it_did(tmp_path: Path) -> None:
+    journal = Journal(tmp_path / "journal.jsonl")
+    scheduler = Scheduler(slots=1, journal=journal)
+    await scheduler.submit(_task(1, tmp_path))
+
+    await scheduler.run(_answered)
+
+    entries = await journal.entries()
+    assert [e.kind for e in entries] == ["task", "task", "task"]
+    assert [e.agent for e in entries] == ["task-1"] * 3
+    assert entries[0].detail.startswith("queued:")
+    assert entries[1].detail == "started"
+    assert entries[2].detail.startswith("answered")
+
+
+async def test_a_scheduler_without_a_journal_writes_nothing(tmp_path: Path) -> None:
+    scheduler = Scheduler(slots=1)
+    await scheduler.submit(_task(1, tmp_path))
+
+    await scheduler.run(_answered)
+
+    assert not (tmp_path / "journal.jsonl").exists()
+
+
+# ---------- the real loop, through the scheduler ----------
+
+
+async def test_agents_share_one_model_and_stay_inside_the_slot_bound(tmp_path: Path) -> None:
+    (tmp_path / "notes.md").write_text("the answer is 42\n", encoding="utf-8")
+    model = ScriptedChatModel(script=[AIMessage(content="", tool_calls=[artifact_call(
+        {"summary": "The file says 42.", "files_touched": ["notes.md"],
+         "risks": [], "confidence": 0.9})])])
+    scheduler = Scheduler(slots=2)
+    for index in range(4):
+        await scheduler.submit(_task(index, tmp_path, prompt="what does notes.md say?"))
+    in_flight = 0
+    peak = 0
+
+    async def runner(task: Task) -> Outcome:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        run = await run_agent(model, task.prompt, Path(task.root), max_steps=2)
+        in_flight -= 1
+        verdict = validate_artifact(run.artifact, Path(task.root))
+        return Outcome(state="answered" if verdict.passed else "failed",
+                       detail="verdict PASS" if verdict.passed else "verdict FAIL")
+
+    results = await scheduler.run(runner)
+
+    assert peak == 2
+    assert all(r.task.state == "answered" for r in results)

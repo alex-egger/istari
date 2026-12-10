@@ -15,6 +15,7 @@ commands:
   bench    measure this machine: fetch weights, verify tool calling, sweep throughput
   agent    ask a ReAct agent a question about a local repository
   build    let an agent change a repository in its own worktree, and merge on a verdict
+  swarm    run several agent tasks at once on one shared llama.cpp server
 
 Run 'istari <command> --help' for the options of one command."""
 
@@ -38,6 +39,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from istari.builder.__main__ import main as build_main
 
         return build_main(rest)
+    if command == "swarm":
+        from istari.swarm.__main__ import main as swarm_main
+
+        return swarm_main(rest)
 
     print(f"unknown command {command!r}\n\n{USAGE}", file=sys.stderr)
     return 2

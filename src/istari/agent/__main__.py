@@ -16,15 +16,8 @@ from istari.bench.models import REPO_ROOT
 
 from .provider import PROVIDERS, ProviderConfig, build_model, resolve_config
 from .react import DEFAULT_MAX_STEPS, run_agent
-from .schema import (
-    AgentRun,
-    AnswerStep,
-    Artifact,
-    StepRecord,
-    StopReason,
-    ToolCallStep,
-    ToolResultStep,
-)
+from .schema import AgentRun, Artifact, StepRecord, StopReason
+from .trace import format_step
 from .validate import Verdict, validate_artifact
 
 RESULTS: Final[Path] = REPO_ROOT / "bench-results"
@@ -48,13 +41,7 @@ class AgentRecord(BaseModel):
 
 
 def _print_step(step: StepRecord) -> None:
-    match step:
-        case ToolCallStep(tools=calls):
-            print("  tool_call: " + ", ".join(f"{c.name}({c.args})" for c in calls), flush=True)
-        case ToolResultStep(name=name, content=content):
-            print(f"    -> {name}: {content[:120]}", flush=True)
-        case AnswerStep(content=content):
-            print(f"  answer: {content[:200]}", flush=True)
+    print(format_step(step), flush=True)
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:

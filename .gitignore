@@ -21,3 +21,4 @@ bench-results/*.log
 # Agent worktrees, and the build logs that carry file contents from a run
 .worktrees/
 bench-results/build-*.jsonl
+bench-results/swarm-*.jsonl
