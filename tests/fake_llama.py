@@ -42,16 +42,26 @@ def _weather_call() -> dict:
     }
 
 
+class _Server(ThreadingHTTPServer):
+    """A threading HTTP server that carries the fake it is serving."""
+
+    fake: FakeLlama
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "fake-llama/1.0"
 
-    def log_message(self, *args: object) -> None:  # keep pytest output readable
+    def log_message(self, format: str, *args: object) -> None:  # keep pytest output readable
         return
 
     @property
     def fake(self) -> FakeLlama:
-        return self.server.fake  # type: ignore[attr-defined]
+        # The stdlib types this as BaseServer; the handler is only ever attached
+        # to _Server, so the narrowing happens here rather than being assumed.
+        server = self.server
+        assert isinstance(server, _Server)
+        return server.fake
 
     # ---------- plumbing ----------
 
@@ -155,7 +165,7 @@ class FakeLlama:
         self.requests: list[dict] = []
         self._lock = threading.Lock()
         self._sem = threading.Semaphore(slots)
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._httpd = _Server(("127.0.0.1", 0), _Handler)
         self._httpd.fake = self
         self._thread: threading.Thread | None = None
         self.cfg = ServerConfig(

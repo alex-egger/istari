@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,7 +23,7 @@ import httpx
 import orjson
 import psutil
 
-from .server import LlamaServer, ServerConfig, free_port
+from .server import LlamaServer, ServerConfig, ServerLike, free_port
 from .telemetry import ThermalMonitor
 from .toolcall import DEFAULT_EXTRA
 
@@ -208,7 +209,7 @@ async def one_request(client: httpx.AsyncClient, url: str, model: str, req: dict
     )
 
 
-async def _sample_resources(server: LlamaServer, stop: asyncio.Event,
+async def _sample_resources(server: ServerLike, stop: asyncio.Event,
                             out: list[tuple[float, int]]) -> None:
     while not stop.is_set():
         out.append((psutil.cpu_percent(interval=None), server.rss_bytes()))
@@ -228,7 +229,7 @@ def pct(values: list[float], p: float) -> float:
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (idx - lo)
 
 
-async def run_cell(server: LlamaServer, model: str, corpus: list[dict], concurrency: int,
+async def run_cell(server: ServerLike, model: str, corpus: list[dict], concurrency: int,
                    repeats: int = 3, warmup: int = 2, temperature: float = 0.0) -> dict:
     url = f"{server.cfg.base_url}/v1/chat/completions"
     max_tokens = int(corpus[0].get("max_tokens") or 0) if corpus else 0
@@ -333,7 +334,7 @@ def parse_topology(spec: str) -> tuple[int, int, int | None]:
     return int(instances), int(slots), threads
 
 
-async def run_topology(servers: list[LlamaServer], model: str, corpus: list[dict],
+async def run_topology(servers: Sequence[ServerLike], model: str, corpus: list[dict],
                        concurrency: int, repeats: int = 1, warmup: int = 1,
                        temperature: float = 0.0) -> dict:
     """Run one cell per server, concurrently, and aggregate.

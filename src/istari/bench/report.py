@@ -117,9 +117,10 @@ def rank(results: Path, hw: fit_mod.Hardware | None = None,
         produces_content = bool(best.get("content_requests", 1)) if best else False
         if best and not produces_content:
             notes.append("no content deltas: this cell measured reasoning, not the artifact")
-        truncated = best.get("truncated_requests") if best else None
-        if truncated:
-            notes.append(f"{truncated}/{best['requests']} requests hit max_tokens")
+        if best is not None:
+            truncated = best.get("truncated_requests")
+            if truncated:
+                notes.append(f"{truncated}/{best['requests']} requests hit max_tokens")
 
         overhead = None
         if plan is not None and rss:

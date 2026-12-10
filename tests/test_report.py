@@ -62,7 +62,9 @@ def test_verdicts_ignore_untagged_files_and_keep_the_newest(tmp_path):
 
 
 def test_best_cell_picks_the_highest_throughput():
-    assert report.best_cell([cell(out=10.0), cell(out=90.0), cell(out=30.0)])["output_tok_s"] == 90.0
+    best = report.best_cell([cell(out=10.0), cell(out=90.0), cell(out=30.0)])
+    assert best is not None
+    assert best["output_tok_s"] == 90.0
     assert report.best_cell([]) is None
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from langchain_openai import ChatOpenAI
 
 from istari.agent.provider import build_model, resolve_config
 
@@ -43,7 +44,8 @@ def test_a_key_never_appears_in_a_repr(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_local_gets_llama_options_and_hosted_does_not(monkeypatch: pytest.MonkeyPatch) -> None:
     local = build_model(resolve_config("local"))
-    assert local.extra_body == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert isinstance(local, ChatOpenAI)
+    assert getattr(local, "extra_body", None) == {"chat_template_kwargs": {"enable_thinking": False}}
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-not-a-real-key")
     monkeypatch.setenv("OPENAI_MODEL", "gpt-test")

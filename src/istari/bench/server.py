@@ -11,7 +11,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Self
+from typing import Protocol, Self
 
 import httpx
 import psutil
@@ -67,6 +67,21 @@ class ServerConfig:
         if self.flash_attn:
             argv += ["-fa", self.flash_attn]
         return argv + self.extra
+
+
+class ServerLike(Protocol):
+    """What the measurement code needs from a server.
+
+    run_cell and run_topology read the configuration and sample RSS; they never
+    start, stop or inspect a process. Saying so as a protocol is what lets a test
+    double stand in for a real llama-server without pretending to be one, and it
+    keeps the measurement code honest about how little it depends on.
+    """
+
+    @property
+    def cfg(self) -> ServerConfig: ...
+
+    def rss_bytes(self) -> int: ...
 
 
 class LlamaServer:

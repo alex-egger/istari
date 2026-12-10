@@ -22,5 +22,7 @@ jobs:
         run: uv sync --python ${{ matrix.python-version }}
       - name: Lint
         run: uv run ruff check src tests
+      - name: Type check
+        run: uv run ty check src tests
       - name: Test
         run: uv run pytest -q

@@ -31,9 +31,16 @@ dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "ruff>=0.17.7",
+    "ty>=1.3.0",
 ]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+
+[tool.ty.environment]
+# The oldest version this package claims to support. Pinning it keeps the check
+# deterministic: without it ty infers whatever the active virtualenv is, which is
+# 3.15 on this machine and 3.13 or 3.14 on CI.
+python-version = "3.13"
