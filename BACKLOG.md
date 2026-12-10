@@ -43,3 +43,8 @@ ranks engines on one workload - not a second benchmark.
 - **No licence, no v0.1.0 tag.**
 - **Measurement fixes.** The throttle flag misfires on a model's first cell; the
   memory model is off at the extremes.
+- **The budget is tight in a swarm.** A live run of four investigators on occ-4b
+  spent 927s of agent time inside 317s of wall clock, and two of the four spent
+  their six-call budget and were rescued by the fallback reporter at one extra
+  model call each. Whether the default should rise with concurrency is a
+  measurement, not a guess.

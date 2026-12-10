@@ -1,7 +1,11 @@
 # istari
 
-Local-first ReAct agents on llama.cpp, with a benchmark that measures the
-machine they run on. v0.1.
+Local agents that run on your own machine, with a benchmark that decides what
+that machine can actually serve. v0.1.
+
+I built it so the configuration comes from measurements instead of defaults:
+which weights fit, how many slots a server should have, how much context a step
+needs, and what a model does when a read does not fit.
 
 Four commands, and the measurements that constrain them:
 

@@ -38,6 +38,11 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
+[tool.ruff.lint]
+# Ruff's defaults plus import sorting, bugbear and pyupgrade. Pinned here so a
+# checkout lints the same on a machine with no global ruff configuration.
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+
 [tool.ty.environment]
 # The oldest version this package claims to support. Pinning it keeps the check
 # deterministic: without it ty infers whatever the active virtualenv is, which is

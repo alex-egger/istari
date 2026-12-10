@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Final
 
-from .schema import AnswerStep, StepRecord, ToolCallStep, ToolResultStep
+from .schema import AnswerStep, LimitStep, StepRecord, ToolCallStep, ToolResultStep
 
 MAX_ANSWER_CHARS: Final[int] = 200
 MAX_RESULT_CHARS: Final[int] = 120
@@ -25,6 +25,8 @@ def format_step(step: StepRecord, *, label: str = "") -> str:
             return f"{label}    -> {name}: {content[:MAX_RESULT_CHARS]}"
         case AnswerStep(content=content):
             return f"{label}  answer: {content[:MAX_ANSWER_CHARS]}"
+        case LimitStep(detail=detail):
+            return f"{label}  limit: {detail[:MAX_DETAIL_CHARS]}"
     return f"{label}  step"
 
 
@@ -37,4 +39,6 @@ def summarise_step(step: StepRecord) -> str:
             return f"result: {name}"
         case AnswerStep(content=content):
             return f"answer: {content[:MAX_DETAIL_CHARS]}"
+        case LimitStep(detail=detail):
+            return f"limit: {detail[:MAX_DETAIL_CHARS]}"
     return "step"

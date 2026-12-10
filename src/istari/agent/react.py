@@ -42,6 +42,7 @@ from .schema import (
     AgentRun,
     AnswerStep,
     Artifact,
+    LimitStep,
     StepRecord,
     StopReason,
     ToolCallRecord,
@@ -91,6 +92,32 @@ def describe(message: BaseMessage) -> StepRecord | None:
         return ToolResultStep(name=str(getattr(message, "name", "") or ""),
                               content=str(message.content)[:MAX_RESULT_CHARS])
     return None
+
+
+def _was_refused(message: BaseMessage, record: StepRecord, attempted: int, budget: int) -> bool:
+    """Did the harness refuse this tool call because the budget ran out?
+
+    A tool message arrives with status="error" when a tool raised, when the
+    model called it wrongly, and when the limiter blocked it. Only the budget
+    tells those apart: the limiter blocks a call once the model has asked for
+    more calls than the budget allows, and nothing runs after that.
+    """
+    return (isinstance(record, ToolResultStep)
+            and attempted > budget
+            and getattr(message, "status", None) == "error")
+
+
+def _budget_note(record: ToolResultStep | AnswerStep) -> LimitStep:
+    """The harness's own message, recorded as a note about the budget.
+
+    Nothing is claimed about whether the tool ran. When the report call is the
+    one that exceeds the budget the harness has already parsed it, so a note
+    saying "was not run" would be false; the limiter's own words are recorded
+    instead, under a kind that cannot be mistaken for a result.
+    """
+    if isinstance(record, ToolResultStep):
+        return LimitStep(detail=f"{record.name}: {record.content}"[:MAX_RESULT_CHARS])
+    return LimitStep(detail=record.content[:MAX_ANSWER_CHARS])
 
 
 def build_loop_agent(model: BaseChatModel, tools: Sequence[BaseTool], *, charter: str,
@@ -148,6 +175,8 @@ async def run_loop(model: BaseChatModel, task: str, *, tools: Sequence[BaseTool]
     structured: BaseModel | None = None
     seen = 0
     exhausted = False
+    attempted = 0  # tool calls the model asked for, run or refused
+    limited = False  # the budget is spent; from here the harness is talking
 
     try:
         async for state in agent.astream(
@@ -168,6 +197,12 @@ async def run_loop(model: BaseChatModel, task: str, *, tools: Sequence[BaseTool]
                 record = describe(message)
                 if record is None:
                     continue
+                if isinstance(record, ToolCallStep):
+                    attempted += len(record.tools)
+                elif isinstance(record, ToolResultStep | AnswerStep) and (
+                        limited or _was_refused(message, record, attempted, max_tool_calls)):
+                    limited = True
+                    record = _budget_note(record)
                 steps.append(record)
                 if on_step is not None:
                     result = on_step(record)

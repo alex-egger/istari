@@ -57,8 +57,17 @@ class AnswerStep(BaseModel):
     content: str
 
 
+class LimitStep(BaseModel):
+    """The harness ended the run: a budget, not the agent's own decision."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["limit"] = "limit"
+    detail: str
+
+
 type StepRecord = Annotated[
-    ToolCallStep | ToolResultStep | AnswerStep, Field(discriminator="kind")
+    ToolCallStep | ToolResultStep | AnswerStep | LimitStep, Field(discriminator="kind")
 ]
 
 type StopReason = Literal[

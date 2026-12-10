@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from istari.agent.schema import AnswerStep, ToolCallRecord, ToolCallStep, ToolResultStep
+from istari.agent.schema import (
+    AnswerStep,
+    LimitStep,
+    ToolCallRecord,
+    ToolCallStep,
+    ToolResultStep,
+)
 from istari.agent.trace import format_step, summarise_step
 
 
@@ -30,3 +36,13 @@ def test_an_answer_is_truncated_both_ways() -> None:
     assert format_step(step).startswith("  answer: ")
     assert len(format_step(step)) < 220
     assert summarise_step(step).startswith("answer: ")
+
+
+def test_a_limit_note_never_reads_as_an_answer() -> None:
+    step = LimitStep(detail="Tool call limit reached: run limit exceeded (7/6 calls).")
+
+    line = format_step(step)
+
+    assert line.startswith("  limit: ")
+    assert "answer" not in line
+    assert summarise_step(step).startswith("limit: ")

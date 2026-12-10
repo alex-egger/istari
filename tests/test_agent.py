@@ -11,7 +11,13 @@ from fake_chat import ScriptedChatModel, artifact_call, tool_call
 from langchain_core.messages import AIMessage
 
 from istari.agent.react import run_agent
-from istari.agent.schema import Artifact, ToolCallStep, ToolResultStep
+from istari.agent.schema import (
+    AnswerStep,
+    Artifact,
+    LimitStep,
+    ToolCallStep,
+    ToolResultStep,
+)
 from istari.agent.validate import validate_artifact
 
 
@@ -84,13 +90,47 @@ async def test_budget_ends_the_loop_and_the_report_still_arrives(tmp_path: Path)
 
     run = await run_agent(model, "what does notes.md say?", _repo(tmp_path), max_steps=2)
 
-    blocked = [step for step in run.steps
-               if isinstance(step, ToolResultStep) and "limit exceeded" in step.content]
+    notes = [step for step in run.steps if isinstance(step, LimitStep)]
     executed = [step for step in run.steps
                 if isinstance(step, ToolResultStep) and step.content.startswith('{"ok":true')]
-    assert blocked, "the budget must stop the third read"
+    assert any("read_file" in note.detail and "limit exceeded" in note.detail
+               for note in notes), "the budget must stop the third read"
     assert len(executed) == 2
+    assert not [step for step in run.steps
+                if isinstance(step, AnswerStep) and "limit" in step.content], \
+        "the limiter's explanation must not be journalled as the agent's answer"
     assert run.artifact is not None
+
+
+async def test_a_prose_answer_at_the_budget_edge_is_still_an_answer(tmp_path: Path) -> None:
+    model = ScriptedChatModel(script=[
+        AIMessage(content="", tool_calls=[_read(call_id="c1")]),
+        AIMessage(content="", tool_calls=[_read(call_id="c2")]),
+        AIMessage(content="It says the answer is 42."),
+        AIMessage(content="", tool_calls=[artifact_call(_artifact_args())]),
+    ])
+
+    run = await run_agent(model, "what does notes.md say?", _repo(tmp_path), max_steps=2)
+
+    answers = [step.content for step in run.steps if isinstance(step, AnswerStep)]
+    assert answers == ["It says the answer is 42."]
+    assert not [step for step in run.steps if isinstance(step, LimitStep)], \
+        "nothing was refused, so nothing is a note about the budget"
+
+
+async def test_a_report_call_over_the_budget_is_still_parsed(tmp_path: Path) -> None:
+    model = ScriptedChatModel(script=[
+        AIMessage(content="", tool_calls=[_read(call_id="c1")]),
+        AIMessage(content="", tool_calls=[artifact_call(_artifact_args())]),
+    ])
+
+    run = await run_agent(model, "what does notes.md say?", _repo(tmp_path), max_steps=1)
+
+    assert run.stopped == "answered"
+    assert run.artifact is not None
+    assert len(model.calls) == 2, "the harness parses the report before the limiter runs"
+    assert [step for step in run.steps if isinstance(step, LimitStep)], \
+        "the budget was still exceeded, and the journal says so"
 
 
 async def test_transport_failure_is_reported_not_raised(tmp_path: Path) -> None:
