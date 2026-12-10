@@ -21,7 +21,7 @@ this repo.
 
 | exists | not yet |
 |---|---|
-| weight fetch, hardware fit, tool-calling gate, throughput and topology sweeps, ranking | the swarm: scheduler, worktrees, merge queue |
+| weight fetch, hardware fit, tool-calling gate, throughput and topology sweeps, ranking | the swarm: scheduler, worktrees, merge queue (contracts only) |
 | one ReAct agent over a local repository, with a deterministic validator | long-running agents that survive a growing transcript |
 | 144 tests, CI on 3.13 and 3.14, ruff clean | the textual TUI and the Django app |
 
