@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from istari.bench import report
 
 
@@ -165,3 +167,71 @@ def test_format_table_lists_every_model(tmp_path):
     table = report.format_table(report.rank(tmp_path))
     assert "out tok/s" in table
     assert "alpha" in table and "beta" in table
+
+
+# ---------- a results directory shared with agent, build and swarm runs ----------
+
+JOURNAL_ENTRY = {"kind": "step", "agent": "task-1", "detail": "tool_call: read_file", "at": 1.0}
+
+
+def write_journal(path: Path, entries: list[dict]) -> None:
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+
+
+def run_record(model: str = "m") -> dict:
+    """An agent, build or swarm record: a model, and no measurement at all."""
+    return {"task": "what does this do?", "provider": "local", "model": model, "root": ".",
+            "steps": [], "artifact": None, "stopped": "answered", "error": None,
+            "verdict": {"passed": True, "findings": []}, "at": 2.0}
+
+
+def test_load_cells_skips_a_journal(tmp_path):
+    write_jsonl(tmp_path / "m.jsonl", [cell(model="m")])
+    write_journal(tmp_path / "swarm-journal-20261210-135759.jsonl", [JOURNAL_ENTRY] * 3)
+    assert len(report.load_cells(tmp_path)) == 1
+
+
+def test_load_cells_skips_a_run_record_that_has_a_model(tmp_path):
+    write_jsonl(tmp_path / "m.jsonl", [cell(model="m"), cell(model="m", concurrency=1)])
+    write_jsonl(tmp_path / "agent-local-m.jsonl", [run_record("m"), run_record("m")])
+    assert len(report.load_cells(tmp_path)) == 2, "a record is not a cell, even with a model"
+
+
+def test_rank_ranks_a_directory_holding_build_and_swarm_runs(tmp_path):
+    """Regression: rank() raised KeyError('model') on the first journal line."""
+    write_jsonl(tmp_path / "m.jsonl", [cell(model="m", throttled=True), cell(model="m", concurrency=1)])
+    write_verdict(tmp_path, "m", "pass", at=1.0)
+    write_journal(tmp_path / "swarm-journal-1.jsonl", [JOURNAL_ENTRY])
+    write_journal(tmp_path / "build-journal-builder-1.jsonl", [JOURNAL_ENTRY])
+    write_jsonl(tmp_path / "swarm-local-m.jsonl", [run_record("m")])
+    write_jsonl(tmp_path / "build-local-m.jsonl", [run_record("m")])
+
+    rows = report.rank(tmp_path)
+
+    assert [r.model for r in rows] == ["m"]
+    # One of two cells, not one of four: the records must not inflate the count.
+    assert any("1/2 cells flagged throttled" in n for n in rows[0].notes)
+
+
+def test_load_cells_tolerates_a_torn_journal_line(tmp_path):
+    """A crashed run can leave a half-written last line; it must not break report."""
+    write_jsonl(tmp_path / "m.jsonl", [cell(model="m")])
+    (tmp_path / "swarm-journal-1.jsonl").write_text(
+        json.dumps(JOURNAL_ENTRY) + '\n{"kind": "step", "agent": "task-2", "det')
+    assert len(report.load_cells(tmp_path)) == 1
+
+
+def test_a_damaged_cell_file_is_still_loud(tmp_path):
+    """A file that does hold cells must not lose one silently."""
+    (tmp_path / "m.jsonl").write_text(json.dumps(cell(model="m")) + '\n{"model": "m", "out')
+    with pytest.raises(ValueError, match="m.jsonl:2"):
+        report.load_cells(tmp_path)
+
+
+def test_load_cells_keeps_a_topology_row(tmp_path):
+    """scale rows carry no slots or concurrency key; they are still cells."""
+    row = {"model": "m", "instances": 2, "slots_per_instance": 2, "total_concurrency": 4,
+           "output_tok_s": 31.0, "completed_per_min": 8.0, "ttft_p50_s": 0.4,
+           "wall_s": 12.0, "output_tokens": 400, "rss_total_gb": 8.0, "at": 1.0}
+    write_jsonl(tmp_path / "m-scale.jsonl", [row])
+    assert [c["output_tok_s"] for c in report.load_cells(tmp_path)] == [31.0]

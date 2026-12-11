@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 
 from . import fit as fit_mod
 
@@ -38,17 +39,55 @@ class Row:
     notes: tuple[str, ...] = ()
 
 
+CELL_MARKERS: Final[frozenset[str]] = frozenset(
+    {"output_tok_s", "completed_per_min", "ttft_p50_s", "wall_s", "requests"}
+)
+
+
+def _parse(line: str) -> dict | None:
+    """The line as a JSON object, or None when it is not one."""
+    try:
+        obj = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _is_cell(obj: object) -> bool:
+    """True for a throughput cell, as run_cell and run_topology write them.
+
+    Both shapes carry a model and the rates that were measured. A run record
+    carries a model and no measurement; a journal entry carries neither.
+    """
+    return (isinstance(obj, dict) and "model" in obj
+            and any(key in obj for key in CELL_MARKERS))
+
+
 def load_cells(results: Path) -> list[dict]:
-    """Every throughput cell in the results directory, tagged with its file."""
+    """Every throughput cell in the results directory, tagged with its file.
+
+    The directory is shared: agent, build and swarm runs write their records and
+    their journals next to the benchmark cells. A journal entry has no model and
+    no measurement, and reading one as a cell raised KeyError in rank(); a run
+    record has a model and no measurement, and quietly inflated a model's cell
+    count. So a file counts as benchmark output only when it holds at least one
+    line that looks like a cell - anything else is skipped whole, and a file that
+    does hold cells must parse completely, so a damaged measurement stays loud
+    instead of vanishing from the ranking.
+    """
     cells: list[dict] = []
     for path in sorted(results.glob("*.jsonl")):
-        for line in path.read_text().splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            cell = json.loads(line)
-            cell["source"] = path.name
-            cells.append(cell)
+        lines = [line.strip() for line in path.read_text().splitlines() if line.strip()]
+        parsed = [_parse(line) for line in lines]
+        if not any(_is_cell(obj) for obj in parsed):
+            continue
+        for number, obj in enumerate(parsed, start=1):
+            if obj is None:
+                raise ValueError(f"{path.name}:{number} is not a JSON object, "
+                                 f"in a file that holds cells")
+            if _is_cell(obj):
+                obj["source"] = path.name
+                cells.append(obj)
     return cells
 
 
