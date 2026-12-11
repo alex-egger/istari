@@ -1,74 +1,186 @@
-"""istari agent "<question>" --root .
+"""istari agent <command> - ask, chat, tools, show.
 
-One investigation: start a server if the provider is local, let the agent read
-the repository, then let the validator decide. The record is appended whether or
-not the verdict passed - a failed run is evidence too.
+A bare question still works: `istari agent "which module ...?"` is
+`istari agent ask "which module ...?"`. The explicit form exists because a
+question that happens to begin with a command word would otherwise be read as
+that command.
+
+  ask    one question, one verdict, one record
+  chat   the same, repeatedly, against one running server
+  tools  what an agent is given for a root, and what the builder adds
+  show   read back the records earlier runs left behind
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import sys
 import time
 from pathlib import Path
 
-from istari.bench import fetch as fetch_mod
+from istari.bench.models import results_dir
 from istari.cli import add_model_args, add_serving_args, exit_code, print_verdict
 from istari.envfile import load as load_env_file
-from istari.results import append_record, results_path
+from istari.harness import RunResult, open_harness
+from istari.results import append_record, read_records, results_path
+from istari.tools import edit_tools, repo_tools
 
-from .provider import ProviderConfig, build_model, resolve_config
-from .react import run_agent
+from .provider import ProviderConfig, resolve_config
 from .record import RunRecord
-from .schema import AgentRun
-from .server import serve
 from .trace import print_step
-from .validate import validate_artifact
+
+COMMANDS = ("ask", "chat", "tools", "show")
+
+
+def _with_default_command(argv: list[str]) -> list[str]:
+    """A bare question is the ask command; anything else is taken as written."""
+    if not argv:
+        return ["ask"]
+    if argv[0] in COMMANDS or argv[0] in {"-h", "--help"}:
+        return argv
+    return ["ask", *argv]
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="python -m istari.agent")
-    parser.add_argument("task", help="a question about the repository")
-    parser.add_argument("--root", default=".", help="directory the agent may read")
-    add_model_args(parser)
-    add_serving_args(parser,
+    sub = parser.add_subparsers(dest="cmd", required=True, metavar="command")
+
+    p = sub.add_parser("ask", help="one question, one verdict (the default)")
+    p.add_argument("task", help="a question about the repository")
+    p.add_argument("--root", default=".", help="directory the agent may read")
+    add_model_args(p)
+    add_serving_args(p,
                      ctx_help="a ~3k prompt plus a ReAct scratchpad does not fit in 4096")
+    p.set_defaults(func=cmd_ask)
+
+    p = sub.add_parser("chat", help="ask repeatedly against one running server")
+    p.add_argument("--root", default=".", help="directory the agent may read")
+    add_model_args(p)
+    add_serving_args(p,
+                     ctx_help="a ~3k prompt plus a ReAct scratchpad does not fit in 4096")
+    p.set_defaults(func=cmd_chat)
+
+    p = sub.add_parser("tools", help="list the tools an agent is given for a root")
+    p.add_argument("--root", default=".", help="directory the agent may read")
+    p.set_defaults(func=cmd_tools)
+
+    p = sub.add_parser("show", help="read back run records from bench-results")
+    p.add_argument("--provider", default=None, help="which record file; default the newest")
+    p.add_argument("--model", default=None, help="which record file; default the newest")
+    p.add_argument("--last", type=int, default=1, help="how many records to print")
+    p.add_argument("--json", action="store_true", help="print the records as JSON lines")
+    p.set_defaults(func=cmd_show)
     return parser.parse_args(argv)
 
 
-async def _investigate(args: argparse.Namespace, root: Path, config: ProviderConfig) -> AgentRun:
-    """One run against an endpoint that is already reachable."""
-    model = build_model(config)
-    return await run_agent(model, args.task, root, max_steps=args.steps, on_step=print_step)
+def _report(task: str, config: ProviderConfig, root: Path, result: RunResult) -> None:
+    """The verdict line, the artifact, and the record every run leaves behind."""
+    print_verdict(result.run, result.verdict)
+    if result.run.artifact is not None:
+        print(f"\n{result.run.artifact.model_dump_json(indent=2)}")
+    append_record(
+        results_path(f"agent-{config.provider}-{config.model}.jsonl"),
+        RunRecord(task=task, provider=config.provider, model=config.model, root=str(root),
+                  steps=result.run.steps, artifact=result.run.artifact,
+                  stopped=result.run.stopped, error=result.run.error,
+                  verdict=result.verdict, at=time.time()))
 
 
-async def _amain(argv: list[str] | None = None) -> int:
-    args = _parse(argv)
+def _harness_kwargs(args: argparse.Namespace, root: Path) -> dict:
+    """What open_harness needs, shared by ask and chat."""
+    return {"base_url": args.base_url, "root": root, "steps": args.steps,
+            "slots": args.slots, "threads": args.threads,
+            "ctx_per_slot": args.ctx_per_slot, "timeout_s": args.timeout,
+            "max_retries": args.retries}
+
+
+async def cmd_ask(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     config = resolve_config(args.provider, args.model, args.base_url)
     print(f"provider={config.provider} model={config.model} root={root}", flush=True)
 
-    if config.provider == "local" and not args.base_url:
-        weights = fetch_mod.resolve(config.model)
-        async with serve(weights, slots=args.slots, threads=args.threads,
-                         ctx_per_slot=args.ctx_per_slot) as base_url:
-            run = await _investigate(args, root, resolve_config("local", config.model, base_url))
-    else:
-        run = await _investigate(args, root, config)
+    async with open_harness(config, **_harness_kwargs(args, root)) as harness:
+        result = await harness.ask(args.task, on_step=print_step)
 
-    verdict = validate_artifact(run.artifact, root)
-    print_verdict(run, verdict)
-    if run.artifact is not None:
-        print(f"\n{run.artifact.model_dump_json(indent=2)}")
+    _report(args.task, config, root, result)
+    return exit_code(result.run, result.verdict)
 
-    append_record(
-        results_path(f"agent-{config.provider}-{config.model}.jsonl"),
-        RunRecord(task=args.task, provider=config.provider, model=config.model,
-                  root=str(root), steps=run.steps, artifact=run.artifact,
-                  stopped=run.stopped, error=run.error, verdict=verdict, at=time.time()))
-    return exit_code(run, verdict)
+
+async def cmd_chat(args: argparse.Namespace) -> int:
+    """One server, many questions: the server start is the expensive part."""
+    root = Path(args.root).resolve()
+    config = resolve_config(args.provider, args.model, args.base_url)
+    print(f"provider={config.provider} model={config.model} root={root}", flush=True)
+    print("one question per line; /quit or ctrl-d to leave", flush=True)
+
+    async with open_harness(config, **_harness_kwargs(args, root)) as harness:
+        while True:
+            try:
+                line = await asyncio.to_thread(input, "\n> ")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            task = line.strip()
+            if not task:
+                continue
+            if task in {"/quit", "/exit"}:
+                break
+            result = await harness.ask(task, on_step=print_step)
+            _report(task, config, root, result)
+    return 0
+
+
+async def cmd_tools(args: argparse.Namespace) -> int:
+    """What the model is given, so the harness can be inspected without running it."""
+    root = Path(args.root).resolve()
+    for label, tools in (("agent: read-only", repo_tools(root)),
+                         ("builder adds: write", edit_tools(root))):
+        print(f"{label}")
+        for tool in tools:
+            print(f"  {tool.name:<12} {tool.description.splitlines()[0]}")
+            for name, spec in (tool.args or {}).items():
+                print(f"      {name}: {spec.get('type', 'any')} - {spec.get('description', '')}")
+        print()
+    return 0
+
+
+def _record_file(provider: str | None, model: str | None) -> Path | None:
+    """The record file to read: the one named, or the most recently written."""
+    directory = results_dir()
+    if not directory.is_dir():
+        return None
+    if provider and model:
+        path = directory / f"agent-{provider}-{model}.jsonl"
+        return path if path.is_file() else None
+    candidates = [p for p in directory.glob(f"agent-{provider or '*'}-{model or '*'}.jsonl")
+                  if p.is_file()]
+    return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
+
+
+async def cmd_show(args: argparse.Namespace) -> int:
+    path = _record_file(args.provider, args.model)
+    if path is None:
+        print(f"no agent records in {results_dir()}", file=sys.stderr)
+        return 2
+    records = read_records(path, RunRecord)
+    print(f"{path.name}: {len(records)} record(s)")
+    for record in records[-max(1, args.last):]:
+        if args.json:
+            print(record.model_dump_json())
+            continue
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record.at))
+        print(f"\n{stamp}  {record.provider}/{record.model}  stopped: {record.stopped}")
+        print(f"  task: {record.task}")
+        for finding in record.verdict.findings:
+            print(f"  {'PASS' if finding.passed else 'FAIL'}  {finding.name:<20} {finding.detail}")
+        if record.artifact is not None:
+            print(f"  answer: {record.artifact.summary}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     load_env_file()
-    return asyncio.run(_amain(argv))
+    raw = _with_default_command(list(sys.argv[1:] if argv is None else argv))
+    args = _parse(raw)
+    return int(asyncio.run(args.func(args)))

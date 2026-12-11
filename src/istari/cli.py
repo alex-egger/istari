@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 from typing import Protocol
 
-from istari.agent.provider import PROVIDERS
+from istari.agent.provider import DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT_S, PROVIDERS
 from istari.agent.react import DEFAULT_MAX_STEPS
 from istari.agent.schema import StopReason
 from istari.agent.validate import Verdict
@@ -29,12 +29,16 @@ class Run(Protocol):
 
 def add_model_args(parser: argparse.ArgumentParser, *,
                    steps_help: str = "tool-call budget") -> None:
-    """Which endpoint to talk to, and how much budget one run gets."""
+    """Which endpoint to talk to, how much budget one run gets, and how patient to be."""
     parser.add_argument("--provider", choices=PROVIDERS, default=None)
     parser.add_argument("--model", default=None)
     parser.add_argument("--base-url", default=None,
                         help="reuse a running OpenAI-compatible server instead of starting one")
     parser.add_argument("--steps", type=int, default=DEFAULT_MAX_STEPS, help=steps_help)
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S,
+                        help="seconds one model call may take before it is retried")
+    parser.add_argument("--retries", type=int, default=DEFAULT_MAX_RETRIES,
+                        help="retries inside one model call; worst case is (retries + 1) x timeout")
 
 
 def add_serving_args(parser: argparse.ArgumentParser, *, slots_help: str | None = None,

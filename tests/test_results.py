@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel
 
-from istari.results import append_cell, append_record, results_path, write_json
+from istari.results import (
+    append_cell,
+    append_record,
+    read_records,
+    results_path,
+    write_json,
+)
 
 
 class _Record(BaseModel):
@@ -64,3 +70,52 @@ def test_write_json_is_indented_for_a_human(monkeypatch: pytest.MonkeyPatch,
     text = path.read_text()
     assert text.startswith("{\n")
     assert json.loads(text) == {"a": [1, 2]}
+
+
+# ---------- reading ----------
+
+def test_read_records_returns_them_in_write_order(tmp_path: Path) -> None:
+    path = tmp_path / "runs.jsonl"
+    append_record(path, _Record(task="first", at=1.0))
+    append_record(path, _Record(task="second", at=2.0))
+
+    assert [record.task for record in read_records(path, _Record)] == ["first", "second"]
+
+
+def test_a_missing_file_is_empty(tmp_path: Path) -> None:
+    assert read_records(tmp_path / "nothing.jsonl", _Record) == []
+
+
+def test_a_torn_final_line_is_skipped(tmp_path: Path) -> None:
+    """A crash mid-write leaves a partial line; it must not lose the records before it."""
+    path = tmp_path / "runs.jsonl"
+    append_record(path, _Record(task="first", at=1.0))
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write('{"task": "sec')
+
+    assert [record.task for record in read_records(path, _Record)] == ["first"]
+
+
+def test_a_complete_final_line_without_a_newline_is_still_read(tmp_path: Path) -> None:
+    path = tmp_path / "runs.jsonl"
+    path.write_text('{"task": "first", "at": 1.0}', encoding="utf-8")
+
+    assert [record.task for record in read_records(path, _Record)] == ["first"]
+
+
+def test_a_corrupt_line_is_an_error_that_names_the_file_and_line(tmp_path: Path) -> None:
+    path = tmp_path / "runs.jsonl"
+    append_record(path, _Record(task="first", at=1.0))
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write("this is not json\n")
+
+    with pytest.raises(ValueError, match=r"runs\.jsonl:2 is not a record"):
+        read_records(path, _Record)
+
+
+def test_the_label_names_what_the_file_holds(tmp_path: Path) -> None:
+    path = tmp_path / "journal.jsonl"
+    path.write_text("this is not json\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="is not a journal entry"):
+        read_records(path, _Record, label="journal entry")

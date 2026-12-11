@@ -15,7 +15,9 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
+
+from istari.results import read_records
 
 type EntryKind = Literal["task", "step", "verdict", "merge"]
 
@@ -58,17 +60,5 @@ class Journal:
         is skipped. Anything else that does not parse is an error: a journal
         that silently drops entries is not a record of anything.
         """
-        if not self.path.exists():
-            return []
-        text = await asyncio.to_thread(self.path.read_text, encoding="utf-8")
-        lines = [line for line in text.splitlines() if line.strip()]
-        torn_tail = bool(text) and not text.endswith("\n")
-        out: list[JournalEntry] = []
-        for number, line in enumerate(lines, start=1):
-            try:
-                out.append(JournalEntry.model_validate_json(line))
-            except ValidationError as exc:
-                if number == len(lines) and torn_tail:
-                    break
-                raise ValueError(f"{self.path}:{number} is not a journal entry: {exc}") from exc
-        return out
+        return await asyncio.to_thread(read_records, self.path, JournalEntry,
+                                       label="journal entry")

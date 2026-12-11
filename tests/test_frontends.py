@@ -30,7 +30,7 @@ FAILING = Verdict.of([Finding(name="produced", passed=False, detail="no structur
 # ---------- flags ----------
 
 def test_the_three_front_ends_share_their_model_and_serving_defaults() -> None:
-    parsed = [agent_cli._parse(["a question"]),
+    parsed = [agent_cli._parse(["ask", "a question"]),
               build_cli._parse(["a change"]),
               swarm_cli._parse(["q1", "q2"])]
 

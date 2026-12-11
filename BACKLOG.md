@@ -35,7 +35,6 @@ ranks engines on one workload - not a second benchmark.
   roughly six reads still ends `context_exhausted`. Checkpoint-restart (write
   a compact evidence summary, restart with the same charter plus that summary)
   is the shape that does not invalidate the prefix cache.
-- **Textual TUI**, after the write path.
 - **Django app.** Needs a database decision: SQLAlchemy 2.1 async, or Django's
   ORM if it becomes the only writer.
 - **Hosted providers have never been exercised against the live APIs.** A fake

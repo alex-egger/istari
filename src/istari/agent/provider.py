@@ -23,6 +23,14 @@ DEFAULT_LOCAL_BASE_URL: Final[str] = "http://127.0.0.1:8080/v1"
 DEFAULT_LOCAL_MODEL: Final[str] = "occ-4b"
 LOCAL_PLACEHOLDER_KEY: Final[str] = "not-needed"
 
+# A hung server must not hang a run, and a transient failure must not cost a
+# step. 300s is far longer than a legitimate call: a ~3,000-token prompt costs
+# about 20s of cold prefill on this machine, and the gate already allows 600s
+# per attempt. Retries are the SDK default, made explicit - and a timed-out
+# call is retried too, so the worst case is (retries + 1) x timeout.
+DEFAULT_TIMEOUT_S: Final[float] = 300.0
+DEFAULT_MAX_RETRIES: Final[int] = 2
+
 
 class ProviderConfig(BaseModel):
     """Which endpoint and which model to talk to."""
@@ -68,20 +76,28 @@ def resolve_config(provider: str | None = None, model: str | None = None,
 
 
 def build_model(config: ProviderConfig, *, temperature: float = 0.0,
-                max_tokens: int = 1024) -> BaseChatModel:
-    """A chat model for this provider. No network call happens here."""
+                max_tokens: int = 1024, timeout_s: float = DEFAULT_TIMEOUT_S,
+                max_retries: int = DEFAULT_MAX_RETRIES) -> BaseChatModel:
+    """A chat model for this provider. No network call happens here.
+
+    timeout_s bounds one request and max_retries bounds the retries the client
+    makes inside it, so neither is silent: a server that stops answering ends
+    the run as an error instead of hanging it.
+    """
     api_key = config.api_key.get_secret_value() if config.api_key is not None else None
 
     if config.provider == "anthropic":
         from langchain_anthropic import ChatAnthropic
 
         return ChatAnthropic(model=config.model, api_key=api_key,
-                             temperature=temperature, max_tokens=max_tokens)
+                             temperature=temperature, max_tokens=max_tokens,
+                             default_request_timeout=timeout_s, max_retries=max_retries)
 
     from langchain_openai import ChatOpenAI
 
     kwargs: dict[str, Any] = {"model": config.model, "api_key": api_key,
-                              "temperature": temperature, "max_tokens": max_tokens}
+                              "temperature": temperature, "max_tokens": max_tokens,
+                              "request_timeout": timeout_s, "max_retries": max_retries}
     if config.base_url:
         kwargs["base_url"] = config.base_url
     if config.provider == "local":

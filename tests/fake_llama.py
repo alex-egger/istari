@@ -18,12 +18,13 @@ scheduler does.
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 
 import httpx
 
@@ -46,6 +47,12 @@ class _Server(ThreadingHTTPServer):
     """A threading HTTP server that carries the fake it is serving."""
 
     fake: FakeLlama
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """A client that gave up - a timeout under test - is not a fake failure."""
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -89,6 +96,8 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         payload = json.loads(self.rfile.read(length) or b"{}")
         self.fake.record(payload)
+        if self.fake.hang_s:
+            time.sleep(self.fake.hang_s)  # a server that has stopped answering
         if self.fake.fail_status:
             self.send_error(self.fake.fail_status)
             return
@@ -148,7 +157,8 @@ class FakeLlama:
                  tokens: int = 40, prompt_tokens: int = 2700, emit_usage: bool = True,
                  tool_mode: str = "sane", fail_status: int = 0, rss_gb: float = 4.0,
                  threads: int = 12, ctx_per_slot: int = 4096,
-                 stream_mode: str = "content", cached_tokens: int = 0) -> None:
+                 stream_mode: str = "content", cached_tokens: int = 0,
+                 hang_s: float = 0.0) -> None:
         self.slots = slots
         self.tok_s = tok_s
         self.prefill_s = prefill_s
@@ -157,6 +167,7 @@ class FakeLlama:
         self.emit_usage = emit_usage
         self.tool_mode = tool_mode
         self.fail_status = fail_status
+        self.hang_s = hang_s
         self.rss_gb = rss_gb
         # "reasoning" reproduces a model that thinks and never emits content,
         # which is what LFM2.5 does under this workload.

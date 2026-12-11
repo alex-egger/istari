@@ -7,7 +7,7 @@ I built it so the configuration comes from measurements instead of defaults:
 which weights fit, how many slots a server should have, how much context a step
 needs, and what a model does when a read does not fit.
 
-Four commands, and the measurements that constrain them:
+Five commands, and the measurements that constrain them:
 
 - **bench** measures what this machine can serve: which weights fit, which
   models actually call tools, how throughput scales with slots, threads and
@@ -21,6 +21,8 @@ Four commands, and the measurements that constrain them:
   against what git sees before anything is committed or merged.
 - **swarm** runs several tasks at once on one shared server, keeping every slot
   busy and refusing work that will not fit in one.
+- **tui** drives one agent or a whole swarm from a terminal, over the same
+  harness the other commands use.
 
 Local is the default and needs no key. OpenAI and Anthropic are wired to the
 same code path, but they have not been exercised against the live APIs from
@@ -32,10 +34,12 @@ this repo.
 |---|---|
 | weight fetch, hardware fit, tool-calling gate, throughput and topology sweeps, ranking | long-running agents that survive a growing transcript |
 | one ReAct agent over a local repository, with a deterministic validator | a swarm of builders: a worktree per task, merged on a verdict |
-| a builder that changes a repository in its own worktree, checked against git and merged on a verdict | the textual TUI and the Django app |
+| a builder that changes a repository in its own worktree, checked against git and merged on a verdict | the Django app |
 | a scheduler that keeps four slots busy on one shared server | a re-run of the tests after each merge |
+| a Textual TUI: an agent pane and a swarm pane over one shared server | |
+| a timeout and retries on every request, so a hung server ends a run | |
 | worktrees, an append-only journal, and a merge queue that never moves your branch | |
-| 261 tests, CI on 3.13, 3.14 and 3.15, ruff and ty clean | |
+| 298 tests, CI on 3.13, 3.14 and 3.15, ruff and ty clean | |
 
 ## Install
 
@@ -102,7 +106,20 @@ verdict: PASS
 ```
 
 `--steps` sets the tool-call budget and `--ctx-per-slot` the context per
-slot; both defaults come from the measurements above.
+slot; both defaults come from the measurements above. `--timeout` bounds one
+request (300s) and `--retries` the retries inside it (2), so a server that
+stops answering ends the run as an error instead of hanging it; a timed-out
+call is retried too, so the worst case is (retries + 1) x timeout.
+
+A bare question is the `ask` command. The others are `chat` (the same loop,
+repeatedly, against one running server), `tools` (what an agent is given for a
+root, and what the builder adds) and `show` (the records earlier runs left
+behind):
+
+```
+istari agent tools --root .
+istari agent show --last 3
+```
 
 ## Run a swarm
 
@@ -118,6 +135,18 @@ can run builders later. A task whose prompt, charter and scratchpad cannot fit
 a slot is refused before it runs rather than dying as a context overflow
 halfway through, and one agent failing does not stop the others. Every task is
 journalled: queued, started, and how it ended.
+
+## Drive it from a terminal
+
+```
+istari tui
+```
+
+A Textual app with two tabs over the same harness the commands drive, so the
+server starts once and is shared. **Agent** takes one question and shows every
+step, the answer and the verdict. **Swarm** takes one task per line, runs them
+`--slots` at a time, and fills a table as each one starts and finishes.
+`ctrl+r` runs the swarm and `ctrl+q` leaves, stopping the server.
 
 ## Change a repository
 
@@ -186,13 +215,16 @@ so the result does not depend on which interpreter happens to be active.
 The benchmark suite runs against a fake llama-server whose timings are known, so
 it asserts the harness reports what the server did rather than what the client
 hoped for. The agent suite runs the real loop, tools and validator against a
-scripted model.
+scripted model. The front ends run against a fake harness, so the TUI is tested
+without a model, a server or a terminal, and the timeout and retry tests run
+against the fake llama-server over a real socket.
 
 ## Known limits
 
-- The TUI and the Django app are not built, and the scheduler runs
-  investigators only: a swarm of builders, one worktree per task, is the next
-  slice.
+- The Django app is not built, and the scheduler runs investigators only: a
+  swarm of builders, one worktree per task, is the next slice.
+- The TUI shows steps as the harness reports them. It does not stream tokens,
+  and leaving abandons a run that is still in flight.
 - Nothing re-runs the tests after a merge, so two changes that each pass can
   still fail together. `--test-cmd` checks the agent's worktree, not the result.
 - A builder agent may change any file in its worktree. The charter, the diff
@@ -216,6 +248,6 @@ scripted model.
 From the original brief: agent swarm architecture, deterministic validation of
 agent tasks (done), long-running agents that finish long abstract tasks without
 drift, git worktrees for N-agent concurrency (done), psutil-driven scaling to N
-local agents, and two front ends - a textual TUI and a Django app.
+local agents, and two front ends - a textual TUI (done) and a Django app.
 
 Deferred items, each with what would make it worth building: [BACKLOG.md](BACKLOG.md).

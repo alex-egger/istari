@@ -1,4 +1,4 @@
-"""Writing into bench-results: the one place that knows the directory.
+"""Reading and writing bench-results: the one place that knows the directory.
 
 Every front end - the benchmark and the three agent CLIs - leaves its evidence
 in the same directory, so the path, the encodings and the append semantics live
@@ -20,7 +20,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from istari.bench.models import results_dir
 
@@ -53,3 +53,27 @@ def append_cell(path: Path, cell: Mapping[str, Any]) -> None:
 def write_json(path: Path, document: Any) -> None:
     """Write one JSON document, indented for a human to read."""
     path.write_text(json.dumps(document, indent=2))
+
+
+def read_records[ModelT: BaseModel](path: Path, model: type[ModelT], *,
+                                    label: str = "record") -> list[ModelT]:
+    """Every record in a JSONL file, in write order.
+
+    A final line without a newline is a write that a crash interrupted, and is
+    skipped. Anything else that does not parse is an error: a file that silently
+    drops records is not a record of anything.
+    """
+    if not path.exists():
+        return []
+    text = path.read_text(encoding="utf-8")
+    lines = [line for line in text.splitlines() if line.strip()]
+    torn_tail = bool(text) and not text.endswith("\n")
+    out: list[ModelT] = []
+    for number, line in enumerate(lines, start=1):
+        try:
+            out.append(model.model_validate_json(line))
+        except ValidationError as exc:
+            if number == len(lines) and torn_tail:
+                break
+            raise ValueError(f"{path}:{number} is not a {label}: {exc}") from exc
+    return out

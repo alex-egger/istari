@@ -95,7 +95,8 @@ async def _amain(argv: list[str] | None = None) -> int:
                                           detail=summarise_step(step), at=time.time()))
 
     async def build(endpoint: ProviderConfig) -> BuildRun:
-        return await run_build(build_model(endpoint), args.task, worktree.path,
+        model = build_model(endpoint, timeout_s=args.timeout, max_retries=args.retries)
+        return await run_build(model, args.task, worktree.path,
                                max_steps=args.steps, on_step=sink)
 
     # The server is stopped before the tests run: a test command in the worktree
