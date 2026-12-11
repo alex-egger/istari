@@ -38,15 +38,29 @@ def save_manifest(entries: dict[str, dict], root: Path | None = None) -> Path:
     return path
 
 
+def _record_path(path: Path, root: Path) -> str:
+    """The path as it is written into the manifest.
+
+    Relative to the weights root whenever the file is inside it, so a manifest
+    that is committed carries no machine's home directory and still resolves on
+    another one.
+    """
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
 def fetch(spec: ModelSpec, root: Path | None = None) -> dict:
-    dest = (root or weights_dir()) / spec.key
+    base = Path(root) if root is not None else weights_dir()
+    dest = base / spec.key
     dest.mkdir(parents=True, exist_ok=True)
     path = Path(hf_hub_download(repo_id=spec.repo, filename=spec.filename, local_dir=dest))
     return {
         "key": spec.key,
         "repo": spec.repo,
         "filename": spec.filename,
-        "path": str(path),
+        "path": _record_path(path, base),
         "size_bytes": path.stat().st_size,
         "sha256": sha256(path),
         "fetched_at": time.time(),
@@ -66,10 +80,14 @@ def fetch_keys(keys: list[str], root: Path | None = None) -> dict[str, dict]:
 
 def resolve(key: str, root: Path | None = None) -> Path:
     """Absolute path to a downloaded weight file, or a clear error."""
+    base = Path(root) if root is not None else weights_dir()
     entry = load_manifest(root).get(key)
     if entry is None:
         raise SystemExit(f"{key} is not in the manifest - run 'python -m istari.bench fetch' first")
-    path = Path(entry["path"])
+    recorded = Path(entry["path"])
+    # A relative entry is relative to the weights root; an absolute one is a
+    # manifest written before paths were recorded that way, and still resolves.
+    path = recorded if recorded.is_absolute() else base / recorded
     if not path.exists():
         raise SystemExit(f"{key} is in the manifest but {path} is missing")
     return path

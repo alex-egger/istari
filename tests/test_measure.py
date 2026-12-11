@@ -129,7 +129,7 @@ def test_cmd_raw_keeps_every_row_with_telemetry(monkeypatch, tmp_path, capsys):
     ]
     monkeypatch.setattr(cli_mod.fetch_mod, "resolve", lambda key, root=None: Path("/tmp/m.gguf"))
     monkeypatch.setattr(cli_mod.bench_mod, "llama_bench", lambda *a, **kw: rows)
-    monkeypatch.setattr(cli_mod, "RESULTS", tmp_path)
+    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
 
     args = argparse.Namespace(model="qwen3.5-4b", prompt=512, gen=128, threads="12",
                               reps=3, kv_quant="f16", flash_attn=None)

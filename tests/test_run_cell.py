@@ -168,7 +168,7 @@ def test_cmd_bench_writes_one_row_per_cell(monkeypatch, tmp_path, capsys):
     fake = FakeLlama(slots=1, tok_s=TOK_S)
     monkeypatch.setattr(cli_mod.fetch_mod, "resolve", lambda *a, **kw: Path("/tmp/m.gguf"))
     monkeypatch.setattr(cli_mod.bench_mod, "server_for", lambda *a, **kw: fake)
-    monkeypatch.setattr(cli_mod, "RESULTS", tmp_path)
+    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
 
     args = argparse.Namespace(model=MODEL, slots="1", concurrency="1,2", threads=12,
                               kv_quant="f16", flash_attn=None, ctx_per_slot=4096,
@@ -196,7 +196,7 @@ def _verify_args(**kw) -> argparse.Namespace:
 def _wire_verify(monkeypatch, tmp_path, fake: FakeLlama) -> None:
     monkeypatch.setattr(cli_mod.fetch_mod, "resolve", lambda *a, **kw: Path("/tmp/m.gguf"))
     monkeypatch.setattr(cli_mod.bench_mod, "server_for", lambda *a, **kw: fake)
-    monkeypatch.setattr(cli_mod, "RESULTS", tmp_path)
+    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
 
 
 def test_cmd_verify_passes_and_records_its_config(monkeypatch, tmp_path):
@@ -293,7 +293,7 @@ def test_cmd_scale_writes_one_row_per_topology(monkeypatch, tmp_path, capsys):
 
     monkeypatch.setattr(cli_mod.fetch_mod, "resolve", lambda *a, **kw: Path("/tmp/m.gguf"))
     monkeypatch.setattr(cli_mod.bench_mod, "server_for", factory)
-    monkeypatch.setattr(cli_mod, "RESULTS", tmp_path)
+    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
     monkeypatch.setattr(cli_mod, "psutil", SimpleNamespace(cpu_count=lambda logical=True: 12))
 
     args = argparse.Namespace(model=MODEL, topology="1x2,2x1", concurrency=2,
@@ -317,3 +317,25 @@ def test_payload_pins_temperature():
     with server:
         asyncio.run(bench_mod.run_cell(server, MODEL, corpus(1), 1, repeats=1, warmup=0))
     assert server.requests[0]["temperature"] == 0.0
+
+
+def test_scale_runs_with_the_default_topology(monkeypatch, tmp_path):
+    """Regression: the default topology was a list, and cmd_scale calls .split().
+
+    The other scale test passes a topology string, so the parser default was
+    never exercised - and `istari bench scale --model X` crashed before its
+    first cell with AttributeError.
+    """
+    def factory(path, **kw):
+        return FakeLlama(slots=kw["slots"], threads=kw["threads"], tok_s=TOK_S)
+
+    monkeypatch.setattr(cli_mod.fetch_mod, "resolve", lambda *a, **kw: Path("/tmp/m.gguf"))
+    monkeypatch.setattr(cli_mod.bench_mod, "server_for", factory)
+    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
+    monkeypatch.setattr(cli_mod, "psutil", SimpleNamespace(cpu_count=lambda logical=True: 12))
+
+    assert cli_mod.main(["scale", "--model", MODEL, "--requests", "2", "--warmup", "0"]) == 0
+
+    rows = [json.loads(line)
+            for line in (tmp_path / f"{MODEL}-scale.jsonl").read_text().splitlines()]
+    assert [r["topology"] for r in rows] == ["1x4", "2x2", "4x1"]

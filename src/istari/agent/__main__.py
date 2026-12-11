@@ -6,21 +6,19 @@ import argparse
 import asyncio
 import time
 from pathlib import Path
-from typing import Final
 
 from pydantic import BaseModel, ConfigDict
 
 from istari.bench import bench as bench_mod
 from istari.bench import fetch as fetch_mod
-from istari.bench.models import REPO_ROOT
+from istari.bench.models import results_dir
+from istari.envfile import load as load_env_file
 
 from .provider import PROVIDERS, ProviderConfig, build_model, resolve_config
 from .react import DEFAULT_MAX_STEPS, run_agent
 from .schema import AgentRun, Artifact, StepRecord, StopReason
 from .trace import format_step
 from .validate import Verdict, validate_artifact
-
-RESULTS: Final[Path] = REPO_ROOT / "bench-results"
 
 
 class AgentRecord(BaseModel):
@@ -92,11 +90,12 @@ async def _amain(argv: list[str] | None = None) -> int:
     if run.artifact is not None:
         print(f"\n{run.artifact.model_dump_json(indent=2)}")
 
-    RESULTS.mkdir(parents=True, exist_ok=True)
+    results = results_dir()
+    results.mkdir(parents=True, exist_ok=True)
     record = AgentRecord(task=args.task, provider=config.provider, model=config.model,
                          root=str(root), steps=run.steps, artifact=run.artifact,
                          stopped=run.stopped, error=run.error, verdict=verdict, at=time.time())
-    with (RESULTS / f"agent-{config.provider}-{config.model}.jsonl").open("a", encoding="utf-8") as fh:
+    with (results / f"agent-{config.provider}-{config.model}.jsonl").open("a", encoding="utf-8") as fh:
         fh.write(record.model_dump_json() + "\n")
     if run.stopped in {"error", "context_exhausted"}:
         return 2
@@ -104,6 +103,7 @@ async def _amain(argv: list[str] | None = None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_env_file()
     return asyncio.run(_amain(argv))
 
 

@@ -19,7 +19,8 @@ from istari.agent.trace import format_step, summarise_step
 from istari.agent.validate import Verdict
 from istari.bench import bench as bench_mod
 from istari.bench import fetch as fetch_mod
-from istari.bench.models import REPO_ROOT
+from istari.bench.models import results_dir
+from istari.envfile import load as load_env_file
 from istari.swarm import (
     GitError,
     Journal,
@@ -35,7 +36,6 @@ from .react import run_build
 from .schema import ChangeArtifact
 from .validate import validate_change
 
-RESULTS: Final[Path] = REPO_ROOT / "bench-results"
 MAX_TASK_CHARS: Final[int] = 200
 MAX_DETAIL_CHARS: Final[int] = 200
 MAX_SUBJECT_CHARS: Final[int] = 72
@@ -112,7 +112,7 @@ async def _amain(argv: list[str] | None = None) -> int:
     except GitError as exc:
         print(f"cannot create a worktree in {root}: {exc}", file=sys.stderr)
         return 2
-    journal = Journal(RESULTS / f"build-journal-{agent}.jsonl")
+    journal = Journal(results_dir() / f"build-journal-{agent}.jsonl")
     await journal.append(JournalEntry(kind="task", agent=agent,
                                       detail=args.task[:MAX_TASK_CHARS], at=time.time()))
     print(f"provider={config.provider} model={config.model} agent={agent} branch={branch}", flush=True)
@@ -190,12 +190,13 @@ async def _amain(argv: list[str] | None = None) -> int:
     else:
         print(f"worktree kept at {worktree.path}")
 
-    RESULTS.mkdir(parents=True, exist_ok=True)
+    results = results_dir()
+    results.mkdir(parents=True, exist_ok=True)
     record = BuildRecord(task=args.task, provider=config.provider, model=config.model,
                          agent=agent, branch=branch, steps=run.steps, artifact=run.artifact,
                          stopped=run.stopped, error=run.error, verdict=verdict, merge=outcome,
                          at=time.time())
-    with (RESULTS / f"build-{config.provider}-{config.model}.jsonl").open("a", encoding="utf-8") as fh:
+    with (results / f"build-{config.provider}-{config.model}.jsonl").open("a", encoding="utf-8") as fh:
         fh.write(record.model_dump_json() + "\n")
 
     if run.stopped in {"error", "context_exhausted"}:
@@ -204,6 +205,7 @@ async def _amain(argv: list[str] | None = None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_env_file()
     return asyncio.run(_amain(argv))
 
 

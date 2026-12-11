@@ -58,7 +58,13 @@ def resolve_config(provider: str | None = None, model: str | None = None,
     name = model or os.environ.get(env_model)
     if not name:
         raise ValueError(f"no model given and {env_model} is not set; see .env.example")
-    return ProviderConfig(provider=chosen, model=name, base_url=base_url, api_key=SecretStr(key))
+    # An OpenAI-compatible endpoint is not always api.openai.com: a gateway such
+    # as OpenRouter speaks the same API from another base URL, and a URL is
+    # configuration rather than a secret, so it is read from the environment.
+    # Anthropic is left alone: build_model does not pass it a base URL yet.
+    resolved_base = base_url or (os.environ.get("OPENAI_BASE_URL") if chosen == "openai" else None)
+    return ProviderConfig(provider=chosen, model=name, base_url=resolved_base,
+                          api_key=SecretStr(key))
 
 
 def build_model(config: ProviderConfig, *, temperature: float = 0.0,

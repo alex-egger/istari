@@ -35,7 +35,7 @@ this repo.
 | a builder that changes a repository in its own worktree, checked against git and merged on a verdict | the textual TUI and the Django app |
 | a scheduler that keeps four slots busy on one shared server | a re-run of the tests after each merge |
 | worktrees, an append-only journal, and a merge queue that never moves your branch | |
-| 209 tests, CI on 3.13 and 3.14, ruff and ty clean | |
+| 243 tests, CI on 3.13, 3.14 and 3.15, ruff and ty clean | |
 
 ## Install
 
@@ -47,7 +47,9 @@ Python 3.13+, and a recent llama.cpp build on PATH: the harness starts
 `llama-server` with `--metrics`, `--no-webui` and `-ctk/-ctv`, and
 `istari bench raw` needs `llama-bench`. Weights are not downloaded
 implicitly - run `istari bench fetch` first. They go to `weights/`, or
-`$ISTARI_WEIGHTS_DIR`.
+`$ISTARI_WEIGHTS_DIR`; `weights/manifest.json` records what was fetched and is
+committed. Bench cells and run records go to `bench-results/`, or
+`$ISTARI_RESULTS_DIR`.
 
 ## Measure
 
@@ -164,8 +166,11 @@ can read what the agent did.
 ## Providers
 
 `local` is the default. `openai` and `anthropic` read their keys from the
-environment; copy `.env.example` to `.env`. `.env` is gitignored, and no key
-is ever read from source.
+environment; `.env.example` lists every variable. A gitignored `.env.toml` at
+the repo root is read at startup and maps `or_url` onto `OPENAI_BASE_URL` and
+`personal` onto `OPENAI_API_KEY`, so an OpenAI-compatible gateway such as
+OpenRouter needs no flags. A variable already exported in your shell always
+wins over the file, and no key is ever read from source.
 
 ## Tests
 
@@ -192,8 +197,8 @@ scripted model.
   still fail together. `--test-cmd` checks the agent's worktree, not the result.
 - A builder agent may change any file in its worktree. The charter, the diff
   check and the test command are the only limits on it.
-- Build and swarm records are gitignored: they contain file contents from
-  the run.
+- Agent, build and swarm records are gitignored: they contain file contents
+  from the run. They are written to `bench-results/`, or `$ISTARI_RESULTS_DIR`.
 - A long task will exhaust the slot. The run stops as `context_exhausted`
   instead of failing obscurely, but nothing trims or summarises the transcript
   yet; raise `--ctx-per-slot` for longer work.

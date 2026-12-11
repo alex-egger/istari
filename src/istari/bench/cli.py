@@ -12,20 +12,21 @@ from pathlib import Path
 
 import psutil
 
+from istari.envfile import load as load_env_file
+
 from . import bench as bench_mod
 from . import fetch as fetch_mod
 from . import fit as fit_mod
 from . import report as report_mod
 from . import toolcall
-from .models import MODELS, REPO_ROOT, SETS, weights_dir
+from .models import MODELS, SETS, results_dir, weights_dir
 from .telemetry import ThermalMonitor
-
-RESULTS = REPO_ROOT / "bench-results"
 
 
 def _results(name: str) -> Path:
-    RESULTS.mkdir(parents=True, exist_ok=True)
-    return RESULTS / name
+    directory = results_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / name
 
 
 def _jsonl(obj: object) -> bytes:
@@ -250,7 +251,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             paths[key] = fetch_mod.resolve(key)
         except SystemExit:
             continue
-    rows = report_mod.rank(RESULTS, hw, paths)
+    rows = report_mod.rank(results_dir(), hw, paths)
     print(report_mod.format_table(rows))
     print()
     for line in report_mod.recommend(rows):
@@ -259,6 +260,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_env_file()
     parser = argparse.ArgumentParser(prog="python -m istari.bench")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -313,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("scale", help="one wide server vs several narrow ones")
     p.add_argument("--model", required=True, choices=sorted(MODELS))
-    p.add_argument("--topology", default=["1x4", "2x2", "4x1"],
+    p.add_argument("--topology", default="1x4,2x2,4x1",
                    help="comma-separated NxS specs; '2x2@12' pins threads per instance")
     p.add_argument("--concurrency", type=int, default=4,
                    help="TOTAL in-flight requests, split evenly across instances")

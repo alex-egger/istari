@@ -61,3 +61,31 @@ def test_anthropic_model_is_built_without_a_request(monkeypatch: pytest.MonkeyPa
     model = build_model(resolve_config("anthropic"))
 
     assert type(model).__name__ == "ChatAnthropic"
+
+
+def test_openai_base_url_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-not-a-real-key")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
+
+    config = resolve_config("openai")
+
+    assert config.base_url == "https://openrouter.ai/api/v1"
+
+
+def test_an_explicit_base_url_wins_over_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-not-a-real-key")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
+
+    config = resolve_config("openai", base_url="http://127.0.0.1:8080/v1")
+
+    assert config.base_url == "http://127.0.0.1:8080/v1"
+
+
+def test_anthropic_does_not_inherit_the_openai_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+    monkeypatch.setenv("ANTHROPIC_MODEL", "claude-test")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
+
+    assert resolve_config("anthropic").base_url is None

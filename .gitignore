@@ -9,16 +9,19 @@ wheels/
 # Virtual environments
 .venv
 
-# Downloaded model weights (provenance lives in weights/manifest.json)
-weights/
+# Downloaded model weights; the manifest is the provenance record and is kept
+weights/*
+!weights/manifest.json
 
 # llama-server logs from benchmark cells; the .jsonl results are worth keeping
 bench-results/*.log
 
 # Local environment; .env.example is committed instead
 .env
+.env.toml
 
-# Agent worktrees, and the build logs that carry file contents from a run
+# Agent worktrees, and the run records that carry file contents from a run
 .worktrees/
+bench-results/agent-*.jsonl
 bench-results/build-*.jsonl
 bench-results/swarm-*.jsonl

@@ -21,6 +21,9 @@ Run 'istari <command> --help' for the options of one command."""
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from istari.envfile import load as load_env_file
+
+    load_env_file()
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in {"-h", "--help"}:
         print(USAGE)

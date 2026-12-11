@@ -251,7 +251,7 @@ def test_cmd_fit_reports_hardware_and_plans(monkeypatch, tmp_path, capsys):
     path = write_gguf(tmp_path / "m.gguf", pairs())
     monkeypatch.setattr(cli_mod.fetch_mod, "resolve", lambda *a, **kw: path)
     monkeypatch.setattr(cli_mod.fit_mod, "probe", lambda *a, **kw: hardware())
-    monkeypatch.setattr(cli_mod, "RESULTS", tmp_path)
+    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
 
     args = argparse.Namespace(model=["qwen3.5-4b"], ctx=4096, json=True)
     assert cli_mod.cmd_fit(args) == 0
@@ -270,7 +270,7 @@ def test_cmd_fit_skips_a_model_that_is_not_downloaded(monkeypatch, tmp_path, cap
 
     monkeypatch.setattr(cli_mod.fetch_mod, "resolve", missing)
     monkeypatch.setattr(cli_mod.fit_mod, "probe", lambda *a, **kw: hardware())
-    monkeypatch.setattr(cli_mod, "RESULTS", tmp_path)
+    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
 
     args = argparse.Namespace(model=["qwen3.5-4b"], ctx=4096, json=False)
     assert cli_mod.cmd_fit(args) == 0

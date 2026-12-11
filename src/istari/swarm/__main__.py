@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import time
 from pathlib import Path
-from typing import Final
 
 from pydantic import BaseModel, ConfigDict
 
@@ -15,13 +14,12 @@ from istari.agent.react import DEFAULT_MAX_STEPS, run_agent
 from istari.agent.schema import AgentRun, Artifact, StepRecord, StopReason
 from istari.agent.trace import format_step, summarise_step
 from istari.agent.validate import Verdict, validate_artifact
-from istari.bench.models import REPO_ROOT
+from istari.bench.models import results_dir
+from istari.envfile import load as load_env_file
 
 from .journal import Journal, JournalEntry
 from .scheduler import Outcome, Scheduler, Task, TaskResult
 from .server import shared_server
-
-RESULTS: Final[Path] = REPO_ROOT / "bench-results"
 
 
 class SwarmRecord(BaseModel):
@@ -59,7 +57,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
 
 async def _run(args: argparse.Namespace, root: Path, config: ProviderConfig) -> int:
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    journal = Journal(RESULTS / f"swarm-journal-{stamp}.jsonl")
+    journal = Journal(results_dir() / f"swarm-journal-{stamp}.jsonl")
     model = build_model(config)
     scheduler = Scheduler(slots=args.slots, ctx_per_slot=args.ctx_per_slot, journal=journal)
 
@@ -104,8 +102,9 @@ async def _run(args: argparse.Namespace, root: Path, config: ProviderConfig) -> 
         mark = "PASS" if verdict is not None and verdict.passed else "FAIL"
         print(f"{result.task.id:<10} {result.task.state:<9} {mark}  {result.task.prompt[:60]}")
 
-    RESULTS.mkdir(parents=True, exist_ok=True)
-    with (RESULTS / f"swarm-{config.provider}-{config.model}.jsonl").open("a", encoding="utf-8") as fh:
+    out_dir = results_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with (out_dir / f"swarm-{config.provider}-{config.model}.jsonl").open("a", encoding="utf-8") as fh:
         for result in results:
             run = runs.get(result.task.id)
             if run is None:
@@ -135,6 +134,7 @@ async def _amain(argv: list[str] | None = None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_env_file()
     return asyncio.run(_amain(argv))
 
 

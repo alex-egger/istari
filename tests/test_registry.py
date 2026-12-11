@@ -85,3 +85,42 @@ def test_sha256_matches_hashlib(tmp_path):
     payload = b"hello world" * 1000
     blob.write_bytes(payload)
     assert fetch_mod.sha256(blob) == hashlib.sha256(payload).hexdigest()
+
+
+def test_results_dir_honours_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path / "custom"))
+    assert models_mod.results_dir() == tmp_path / "custom"
+
+
+def test_results_dir_defaults_to_repo_bench_results(monkeypatch):
+    monkeypatch.delenv("ISTARI_RESULTS_DIR", raising=False)
+    assert models_mod.results_dir() == models_mod.REPO_ROOT / "bench-results"
+
+
+def test_fetch_records_a_path_relative_to_the_weights_root(monkeypatch, tmp_path):
+    spec = models_mod.MODELS["qwen3.5-4b"]
+    target = tmp_path / spec.key / spec.filename
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"0123456789")
+    monkeypatch.setattr(fetch_mod, "hf_hub_download", lambda **kw: str(target))
+
+    entry = fetch_mod.fetch(spec, root=tmp_path)
+    fetch_mod.save_manifest({spec.key: entry}, root=tmp_path)
+
+    assert entry["path"] == f"{spec.key}/{spec.filename}", "a manifest must not carry a home directory"
+    assert fetch_mod.resolve(spec.key, root=tmp_path) == target
+
+
+def test_resolve_reads_a_relative_path_against_the_weights_root(tmp_path):
+    weight = tmp_path / "x" / "x.gguf"
+    weight.parent.mkdir(parents=True)
+    weight.write_bytes(b"weights")
+    fetch_mod.save_manifest({"x": {"path": "x/x.gguf"}}, root=tmp_path)
+    assert fetch_mod.resolve("x", root=tmp_path) == weight
+
+
+def test_resolve_still_accepts_an_absolute_manifest_path(tmp_path):
+    weight = tmp_path / "x.gguf"
+    weight.write_bytes(b"weights")
+    fetch_mod.save_manifest({"x": {"path": str(weight)}}, root=tmp_path)
+    assert fetch_mod.resolve("x", root=tmp_path) == weight

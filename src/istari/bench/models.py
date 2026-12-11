@@ -14,11 +14,23 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_WEIGHTS_DIR = REPO_ROOT / "weights"
+DEFAULT_RESULTS_DIR = REPO_ROOT / "bench-results"
 
 
 def weights_dir() -> Path:
     """Weights live in $ISTARI_WEIGHTS_DIR, defaulting to <repo>/weights."""
     return Path(os.environ.get("ISTARI_WEIGHTS_DIR", DEFAULT_WEIGHTS_DIR)).expanduser()
+
+
+def results_dir() -> Path:
+    """Bench cells and run records live in $ISTARI_RESULTS_DIR, defaulting to
+    <repo>/bench-results.
+
+    A run against another repository still writes its record here unless this is
+    set, so an agent reading a private checkout would otherwise leave that
+    checkout's file contents in istari's own results directory.
+    """
+    return Path(os.environ.get("ISTARI_RESULTS_DIR", DEFAULT_RESULTS_DIR)).expanduser()
 
 
 @dataclass(frozen=True, slots=True)
