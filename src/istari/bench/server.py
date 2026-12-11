@@ -142,3 +142,25 @@ class LlamaServer:
         if self.proc is None or self.proc.poll() is not None:
             return 0
         return psutil.Process(self.proc.pid).memory_info().rss
+
+
+def server_for(model_path: Path, slots: int, threads: int, ctx_per_slot: int,
+               kv_quant: str = "f16", flash_attn: str | None = None,
+               log_path: Path | None = None) -> LlamaServer:
+    """A server on a free port, configured for one cell or one run.
+
+    The port is chosen here rather than fixed so that several instances of the
+    same model can be up at once, which is what a topology comparison needs.
+    """
+    return LlamaServer(
+        ServerConfig(
+            model=model_path,
+            port=free_port(),
+            slots=slots,
+            threads=threads,
+            ctx_per_slot=ctx_per_slot,
+            kv_quant=kv_quant,
+            flash_attn=flash_attn,
+        ),
+        log_path=log_path,
+    )

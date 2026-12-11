@@ -57,7 +57,7 @@ class MergeQueue:
         work happens.
         """
         if not verdict.passed:
-            failed = ", ".join(f.name for f in verdict.findings if not f.passed) or "no findings"
+            failed = ", ".join(verdict.failed_names) or "no findings"
             return MergeOutcome(branch=branch, state="rejected",
                                 detail=f"verdict did not pass: {failed}")
         if not await ref_exists(self.repo, f"refs/heads/{branch}"):

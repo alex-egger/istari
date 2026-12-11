@@ -2,7 +2,8 @@
 
 Three front ends need this - the investigator, the builder and the swarm - and
 the swarm needs it labelled, because its agents interleave. One implementation
-with a label argument beats three copies of the same match statement.
+with a label argument beats three copies of the same match statement, and
+print_step is here so that none of them re-implements the flush either.
 """
 
 from __future__ import annotations
@@ -28,6 +29,11 @@ def format_step(step: StepRecord, *, label: str = "") -> str:
         case LimitStep(detail=detail):
             return f"{label}  limit: {detail[:MAX_DETAIL_CHARS]}"
     return f"{label}  step"
+
+
+def print_step(step: StepRecord, *, label: str = "") -> None:
+    """One line, written as it happens: a long run is watched, not read afterwards."""
+    print(format_step(step, label=label), flush=True)
 
 
 def summarise_step(step: StepRecord) -> str:

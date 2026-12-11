@@ -7,9 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from istari.bench import bench as bench_mod
-from istari.bench import fetch as fetch_mod
-from istari.swarm import shared_server
+from istari.agent.server import serve
+from istari.bench import server as server_mod
 
 
 class _FakeServer:
@@ -25,7 +24,7 @@ class _FakeServer:
         self.stopped += 1
 
 
-def _patch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[_FakeServer, dict]:
+def _patch(monkeypatch: pytest.MonkeyPatch) -> tuple[_FakeServer, dict]:
     fake = _FakeServer()
     seen: dict = {}
 
@@ -34,17 +33,17 @@ def _patch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[_FakeServer
         seen.update(kwargs)
         return fake
 
-    monkeypatch.setattr(fetch_mod, "resolve", lambda key, root=None: tmp_path / "model.gguf")
-    monkeypatch.setattr(bench_mod, "server_for", server_for)
+    monkeypatch.setattr(server_mod, "server_for", server_for)
     return fake, seen
 
 
 async def test_the_server_starts_once_and_yields_its_base_url(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    fake, seen = _patch(monkeypatch, tmp_path)
+    fake, seen = _patch(monkeypatch)
+    weights = tmp_path / "model.gguf"
 
-    async with shared_server("occ-4b", slots=4, threads=12, ctx_per_slot=8192) as base_url:
+    async with serve(weights, slots=4, threads=12, ctx_per_slot=8192) as base_url:
         assert base_url == "http://127.0.0.1:9999/v1"
         assert fake.started == 1
         assert fake.stopped == 0
@@ -53,31 +52,16 @@ async def test_the_server_starts_once_and_yields_its_base_url(
     assert seen["slots"] == 4
     assert seen["threads"] == 12
     assert seen["ctx_per_slot"] == 8192
-    assert seen["path"] == tmp_path / "model.gguf"
+    assert seen["path"] == weights
 
 
 async def test_the_server_is_stopped_even_when_the_block_raises(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    fake, _ = _patch(monkeypatch, tmp_path)
+    fake, _ = _patch(monkeypatch)
 
     with pytest.raises(RuntimeError, match="fell over"):
-        async with shared_server("occ-4b"):
+        async with serve(tmp_path / "model.gguf"):
             raise RuntimeError("the swarm fell over")
 
     assert fake.stopped == 1, "a leaked server holds the model in memory"
-
-
-async def test_missing_weights_cost_a_message_not_a_server(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    def missing(key: str, root: Path | None = None) -> Path:
-        raise SystemExit(f"{key} is not in the manifest - run 'python -m istari.bench fetch' first")
-
-    monkeypatch.setattr(fetch_mod, "resolve", missing)
-    monkeypatch.setattr(bench_mod, "server_for",
-                        lambda *args, **kwargs: pytest.fail("no server should be created"))
-
-    with pytest.raises(SystemExit, match="not in the manifest"):
-        async with shared_server("occ-4b"):
-            pass

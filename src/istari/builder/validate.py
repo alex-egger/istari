@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from istari.agent.validate import Finding, Verdict, validate_fields
+from istari.agent.validate import NO_ARTIFACT, Finding, Verdict, validate_fields
 from istari.swarm.git import changed_paths
 
 from .schema import ChangeArtifact
@@ -65,8 +65,7 @@ async def validate_change(artifact: ChangeArtifact | Mapping[str, Any] | None, w
     run leaves behind.
     """
     if artifact is None:
-        return Verdict(passed=False, findings=[
-            Finding(name="produced", passed=False, detail="no structured artifact was returned")])
+        return Verdict(passed=False, findings=[NO_ARTIFACT])
 
     data: Mapping[str, Any] = (artifact.model_dump() if isinstance(artifact, ChangeArtifact)
                                else artifact)
@@ -96,4 +95,4 @@ async def validate_change(artifact: ChangeArtifact | Mapping[str, Any] | None, w
         findings.append(Finding(name="tests_pass", passed=passed,
                                 detail="command exited 0" if passed else tail))
 
-    return Verdict(passed=all(f.passed for f in findings), findings=findings)
+    return Verdict.of(findings)

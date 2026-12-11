@@ -1,4 +1,4 @@
-"""The swarm: scheduler, worktrees, merge queue, journal, shared server.
+"""The swarm: scheduler, worktrees, merge queue, journal.
 
 The scheduler keeps four slots busy on one server and refuses work that will not
 fit in a slot. Worktrees, the merge queue and the journal are implemented and
@@ -20,7 +20,6 @@ from .scheduler import (
     TaskState,
     estimate_tokens,
 )
-from .server import shared_server
 from .worktrees import Worktree, WorktreePool
 
 __all__ = [
@@ -30,5 +29,4 @@ __all__ = [
     "Outcome", "Scheduler", "Task", "TaskResult", "TaskRunner", "TaskState",
     "Worktree", "WorktreePool",
     "changed_paths", "commit_paths", "estimate_tokens", "git", "ref_exists",
-    "shared_server",
 ]

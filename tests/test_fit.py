@@ -14,27 +14,28 @@ from pathlib import Path
 
 import pytest
 
-from istari.bench import cli as cli_mod
-from istari.bench import fit
+from istari.bench import fit, gguf
+from istari.bench import hardware as hardware_mod
+from istari.bench.commands import fit as fit_cmd
 
 # ---------- a synthetic GGUF ----------
 
 def _encode(type_id: int, value) -> bytes:
-    if type_id == fit.STRING:
+    if type_id == gguf.STRING:
         raw = value.encode()
         return struct.pack("<Q", len(raw)) + raw
-    if type_id == fit.ARRAY:
+    if type_id == gguf.ARRAY:
         elem, items = value
         out = struct.pack("<I", elem) + struct.pack("<Q", len(items))
-        if elem == fit.STRING:
+        if elem == gguf.STRING:
             for item in items:
                 raw = item.encode()
                 out += struct.pack("<Q", len(raw)) + raw
         else:
-            fmt = fit._SCALARS[elem][0]  # the module's own format table
+            fmt = gguf._SCALARS[elem][0]  # the module's own format table
             out += struct.pack(f"<{len(items)}{fmt[1:]}", *items)
         return out
-    return struct.pack(fit._SCALARS[type_id][0], value)
+    return struct.pack(gguf._SCALARS[type_id][0], value)
 
 
 def write_gguf(path: Path, kv: list[tuple[str, int, object]]) -> Path:
@@ -56,40 +57,40 @@ def pairs(*, arch: str = "llama", layers: int = 32, heads: int = 32,
           value_length: int | None = None,
           extra: tuple = ()) -> list[tuple[str, int, object]]:
     out: list[tuple[str, int, object]] = [
-        ("general.architecture", fit.STRING, arch),
-        (f"{arch}.block_count", fit.UINT32, layers),
-        (f"{arch}.embedding_length", fit.UINT32, embed),
-        (f"{arch}.attention.head_count", fit.UINT32, heads),
+        ("general.architecture", gguf.STRING, arch),
+        (f"{arch}.block_count", gguf.UINT32, layers),
+        (f"{arch}.embedding_length", gguf.UINT32, embed),
+        (f"{arch}.attention.head_count", gguf.UINT32, heads),
     ]
     if kv_heads is not None:
-        out.append((f"{arch}.attention.head_count_kv", fit.UINT32, kv_heads))
+        out.append((f"{arch}.attention.head_count_kv", gguf.UINT32, kv_heads))
     if key_length is not None:
-        out.append((f"{arch}.attention.key_length", fit.UINT32, key_length))
+        out.append((f"{arch}.attention.key_length", gguf.UINT32, key_length))
     if value_length is not None:
-        out.append((f"{arch}.attention.value_length", fit.UINT32, value_length))
+        out.append((f"{arch}.attention.value_length", gguf.UINT32, value_length))
     return out + list(extra)
 
 
-def hardware(**kw) -> fit.Hardware:
+def hardware(**kw) -> hardware_mod.Hardware:
     base = {"cpu_brand": "test cpu", "physical_cores": 12, "logical_cores": 24,
             "ram_total_gb": 62.0, "ram_available_gb": 46.0, "disk_free_gb": 2000.0,
             "gpu": "none", "gpu_vram_gb": None, "thermal_sensors": 13,
             "clock_source": "cpufreq"}
     base.update(kw)
-    return fit.Hardware(**base)
+    return hardware_mod.Hardware(**base)
 
 
 # ---------- metadata ----------
 
 def test_metadata_reads_scalars_and_skips_large_arrays(tmp_path):
     path = write_gguf(tmp_path / "m.gguf", [
-        ("general.architecture", fit.STRING, "llama"),
-        ("llama.block_count", fit.UINT32, 32),
-        ("tokenizer.ggml.scores", fit.ARRAY, (fit.FLOAT32, [0.5] * 9000)),
-        ("tokenizer.ggml.tokens", fit.ARRAY, (fit.STRING, ["a"] * 2000)),
-        ("general.name", fit.STRING, "after the arrays"),
+        ("general.architecture", gguf.STRING, "llama"),
+        ("llama.block_count", gguf.UINT32, 32),
+        ("tokenizer.ggml.scores", gguf.ARRAY, (gguf.FLOAT32, [0.5] * 9000)),
+        ("tokenizer.ggml.tokens", gguf.ARRAY, (gguf.STRING, ["a"] * 2000)),
+        ("general.name", gguf.STRING, "after the arrays"),
     ])
-    meta = fit.read_metadata(path)
+    meta = gguf.read_metadata(path)
     assert meta["general.architecture"] == "llama"
     assert meta["llama.block_count"] == 32
     assert meta["tokenizer.ggml.scores"] is None
@@ -100,63 +101,63 @@ def test_metadata_reads_scalars_and_skips_large_arrays(tmp_path):
 
 def test_small_numeric_arrays_are_kept(tmp_path):
     path = write_gguf(tmp_path / "m.gguf", [
-        ("llama.attention.head_count_kv", fit.ARRAY, (fit.UINT32, [0, 8, 0, 8])),
+        ("llama.attention.head_count_kv", gguf.ARRAY, (gguf.UINT32, [0, 8, 0, 8])),
     ])
-    assert fit.read_metadata(path)["llama.attention.head_count_kv"] == [0, 8, 0, 8]
+    assert gguf.read_metadata(path)["llama.attention.head_count_kv"] == [0, 8, 0, 8]
 
 
 def test_rejects_a_file_that_is_not_gguf(tmp_path):
     path = tmp_path / "x.gguf"
     path.write_bytes(b"NOPE" + b"\0" * 64)
     with pytest.raises(ValueError, match="not a GGUF"):
-        fit.read_metadata(path)
+        gguf.read_metadata(path)
 
 
 def test_rejects_truncated_metadata(tmp_path):
-    good = write_gguf(tmp_path / "g.gguf", [("general.architecture", fit.STRING, "llama")])
+    good = write_gguf(tmp_path / "g.gguf", [("general.architecture", gguf.STRING, "llama")])
     path = tmp_path / "t.gguf"
     path.write_bytes(good.read_bytes()[:-4])
     with pytest.raises(ValueError, match="truncated"):
-        fit.read_metadata(path)
+        gguf.read_metadata(path)
 
 
 # ---------- KV arithmetic ----------
 
 def test_kv_bytes_per_token_for_a_known_shape(tmp_path):
-    meta = fit.read_metadata(write_gguf(tmp_path / "m.gguf", pairs()))
+    meta = gguf.read_metadata(write_gguf(tmp_path / "m.gguf", pairs()))
     # 32 layers x 8 kv heads x (128 + 128) x 2 bytes = 128 KiB per token.
-    assert fit.kv_bytes_per_token(meta, "f16") == 32 * 8 * 256 * 2
-    assert fit.kv_bytes_per_token(meta, "q8_0") == pytest.approx(32 * 8 * 256 * 34 / 32)
+    assert gguf.kv_bytes_per_token(meta, "f16") == 32 * 8 * 256 * 2
+    assert gguf.kv_bytes_per_token(meta, "q8_0") == pytest.approx(32 * 8 * 256 * 34 / 32)
 
 
 def test_kv_falls_back_to_head_count_without_kv_heads(tmp_path):
-    meta = fit.read_metadata(write_gguf(tmp_path / "m.gguf", pairs(kv_heads=None)))
-    assert fit.kv_bytes_per_token(meta, "f16") == 32 * 32 * 256 * 2
+    meta = gguf.read_metadata(write_gguf(tmp_path / "m.gguf", pairs(kv_heads=None)))
+    assert gguf.kv_bytes_per_token(meta, "f16") == 32 * 32 * 256 * 2
 
 
 def test_kv_honours_explicit_key_and_value_lengths(tmp_path):
-    meta = fit.read_metadata(write_gguf(
+    meta = gguf.read_metadata(write_gguf(
         tmp_path / "m.gguf", pairs(key_length=192, value_length=128)))
-    assert fit.kv_bytes_per_token(meta, "f16") == 32 * 8 * (192 + 128) * 2
+    assert gguf.kv_bytes_per_token(meta, "f16") == 32 * 8 * (192 + 128) * 2
 
 
 def test_kv_sums_per_layer_arrays_and_skips_cache_free_layers(tmp_path):
     path = write_gguf(tmp_path / "m.gguf", [
-        ("general.architecture", fit.STRING, "lfm2"),
-        ("lfm2.block_count", fit.UINT32, 4),
-        ("lfm2.embedding_length", fit.UINT32, 4096),
-        ("lfm2.attention.head_count", fit.UINT32, 32),
-        ("lfm2.attention.head_count_kv", fit.ARRAY, (fit.UINT32, [0, 8, 0, 8])),
+        ("general.architecture", gguf.STRING, "lfm2"),
+        ("lfm2.block_count", gguf.UINT32, 4),
+        ("lfm2.embedding_length", gguf.UINT32, 4096),
+        ("lfm2.attention.head_count", gguf.UINT32, 32),
+        ("lfm2.attention.head_count_kv", gguf.ARRAY, (gguf.UINT32, [0, 8, 0, 8])),
     ])
-    meta = fit.read_metadata(path)
+    meta = gguf.read_metadata(path)
     # Two of four layers keep a cache; a zero must not be counted as a head.
-    assert fit.kv_bytes_per_token(meta, "f16") == 16 * 256 * 2
+    assert gguf.kv_bytes_per_token(meta, "f16") == 16 * 256 * 2
 
 
 def test_unknown_kv_quant_is_rejected(tmp_path):
-    meta = fit.read_metadata(write_gguf(tmp_path / "m.gguf", pairs()))
+    meta = gguf.read_metadata(write_gguf(tmp_path / "m.gguf", pairs()))
     with pytest.raises(ValueError, match="unknown KV quantisation"):
-        fit.kv_bytes_per_token(meta, "q2_k")
+        gguf.kv_bytes_per_token(meta, "q2_k")
 
 
 # ---------- slot heuristic ----------
@@ -249,12 +250,12 @@ def test_plan_accepts_a_manifest_size_for_an_undownloaded_model(tmp_path):
 
 def test_cmd_fit_reports_hardware_and_plans(monkeypatch, tmp_path, capsys):
     path = write_gguf(tmp_path / "m.gguf", pairs())
-    monkeypatch.setattr(cli_mod.fetch_mod, "resolve", lambda *a, **kw: path)
-    monkeypatch.setattr(cli_mod.fit_mod, "probe", lambda *a, **kw: hardware())
+    monkeypatch.setattr(fit_cmd.fetch_mod, "resolve", lambda *a, **kw: path)
+    monkeypatch.setattr(fit_cmd.hardware_mod, "probe", lambda *a, **kw: hardware())
     monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
 
     args = argparse.Namespace(model=["qwen3.5-4b"], ctx=4096, json=True)
-    assert cli_mod.cmd_fit(args) == 0
+    assert fit_cmd.cmd_fit(args) == 0
 
     out = capsys.readouterr().out
     assert "physical" in out and "fits" in out
@@ -268,10 +269,10 @@ def test_cmd_fit_skips_a_model_that_is_not_downloaded(monkeypatch, tmp_path, cap
     def missing(*a, **kw):
         raise SystemExit("not in the manifest")
 
-    monkeypatch.setattr(cli_mod.fetch_mod, "resolve", missing)
-    monkeypatch.setattr(cli_mod.fit_mod, "probe", lambda *a, **kw: hardware())
+    monkeypatch.setattr(fit_cmd.fetch_mod, "resolve", missing)
+    monkeypatch.setattr(fit_cmd.hardware_mod, "probe", lambda *a, **kw: hardware())
     monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
 
     args = argparse.Namespace(model=["qwen3.5-4b"], ctx=4096, json=False)
-    assert cli_mod.cmd_fit(args) == 0
+    assert fit_cmd.cmd_fit(args) == 0
     assert "not downloaded" in capsys.readouterr().out

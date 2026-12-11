@@ -35,7 +35,7 @@ this repo.
 | a builder that changes a repository in its own worktree, checked against git and merged on a verdict | the textual TUI and the Django app |
 | a scheduler that keeps four slots busy on one shared server | a re-run of the tests after each merge |
 | worktrees, an append-only journal, and a merge queue that never moves your branch | |
-| 243 tests, CI on 3.13, 3.14 and 3.15, ruff and ty clean | |
+| 261 tests, CI on 3.13, 3.14 and 3.15, ruff and ty clean | |
 
 ## Install
 

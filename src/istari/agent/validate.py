@@ -10,9 +10,9 @@ the cited file exists.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -38,6 +38,20 @@ class Verdict(BaseModel):
 
     passed: bool
     findings: list[Finding] = Field(default_factory=list)
+
+    @classmethod
+    def of(cls, findings: Sequence[Finding]) -> Verdict:
+        """A verdict over these findings: passed only when every one passed."""
+        return cls(passed=all(f.passed for f in findings), findings=list(findings))
+
+    @property
+    def failed_names(self) -> tuple[str, ...]:
+        """The checks that did not pass, by name, in order."""
+        return tuple(f.name for f in self.findings if not f.passed)
+
+
+NO_ARTIFACT: Final[Finding] = Finding(
+    name="produced", passed=False, detail="no structured artifact was returned")
 
 
 def validate_fields(data: Mapping[str, Any], root: Path, *,
@@ -98,9 +112,7 @@ def validate_artifact(artifact: Artifact | Mapping[str, Any] | None, root: Path)
     that can be interleaved with the thing it judges is harder to trust.
     """
     if artifact is None:
-        return Verdict(passed=False, findings=[
-            Finding(name="produced", passed=False, detail="no structured artifact was returned")])
+        return Verdict(passed=False, findings=[NO_ARTIFACT])
 
     data: Mapping[str, Any] = artifact.model_dump() if isinstance(artifact, Artifact) else artifact
-    findings = validate_fields(data, root)
-    return Verdict(passed=all(f.passed for f in findings), findings=findings)
+    return Verdict.of(validate_fields(data, root))

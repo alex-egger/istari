@@ -1,7 +1,9 @@
 """istari: a local-first agent swarm, measured on the machine it runs on.
 
-The console entry point dispatches to the two subsystems that exist today: the
-inference benchmark, and the ReAct agent.
+The console entry point dispatches to the four front ends that exist today: the
+inference benchmark, the investigator, the builder and the swarm. Each one owns
+its own parser and loads the optional .env.toml itself, so this module only has
+to choose between them.
 """
 
 from __future__ import annotations
@@ -21,9 +23,6 @@ Run 'istari <command> --help' for the options of one command."""
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    from istari.envfile import load as load_env_file
-
-    load_env_file()
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in {"-h", "--help"}:
         print(USAGE)
@@ -35,15 +34,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return bench_main(rest)
     if command == "agent":
-        from istari.agent.__main__ import main as agent_main
+        from istari.agent.cli import main as agent_main
 
         return agent_main(rest)
     if command == "build":
-        from istari.builder.__main__ import main as build_main
+        from istari.builder.cli import main as build_main
 
         return build_main(rest)
     if command == "swarm":
-        from istari.swarm.__main__ import main as swarm_main
+        from istari.swarm.cli import main as swarm_main
 
         return swarm_main(rest)
 
