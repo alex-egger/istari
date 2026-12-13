@@ -26,6 +26,38 @@ one. Three things make it more than a `--backend` switch:
 The deliverable would be a second server-lifecycle adapter plus a report that
 ranks engines on one workload - not a second benchmark.
 
+## Mesa as an offline simulator for swarm policy
+
+[Mesa](https://mesa.readthedocs.io/) is an Apache-2.0 agent-based modelling
+framework in Python: a model, agent classes, built-in agent management, data
+collectors, batch runs over parameter values and a browser visualisation. PyPI's
+current release is 3.5.4; the development docs are already a 4.0 line, so check
+the API of whichever version this picks up rather than trusting a note here.
+
+The reason it looks right for this repository: every swarm policy question is
+answered today by running real agents on this machine. Slots, budget, admission
+estimate, retries - each answer costs minutes of prefill, so the policies nobody
+measured are the policies nobody tried. A Mesa model whose agents are *simulated*
+investigators (a prompt, a growing transcript, a per-step cost, a budget, a
+context limit) would rank policies in seconds, and its collectors could emit the
+same cell shape `bench-results` already uses.
+
+What would have to be true before it earns a place:
+
+- **The simulation is calibrated, not assumed.** The trajectories written by
+  `--trajectory` are the calibration data: measured step latencies, token growth
+  and budget exhaustion per run. A simulator that has not been checked against
+  them is a guess with a nice API.
+- **Mesa's model fits the scheduler's.** The scheduler is a queue with a fixed
+  slot count, not a spatial grid. The parts worth using are the model loop, the
+  agent sets and the batch/analysis half; the rest should be left alone.
+- **It stays off the agent path.** This is a branch experiment. Nothing in the
+  loop, the harness or the front ends needs a simulation framework as a
+  dependency.
+
+The deliverable would be a branch with one calibrated model and a report ranking
+two or three policies against a measured run - not a dependency in `main`.
+
 ## Already deferred
 
 - **A swarm of builders.** The scheduler runs investigators. A task that
