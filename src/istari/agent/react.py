@@ -29,7 +29,13 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain.agents.structured_output import ToolStrategy
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AnyMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+)
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphRecursionError
 from langgraph.graph.state import CompiledStateGraph
@@ -49,6 +55,7 @@ from .schema import (
     ToolCallStep,
     ToolResultStep,
 )
+from .trajectory import TrajectoryWriter
 
 StepSink = Callable[[StepRecord], Awaitable[None] | None]
 
@@ -165,8 +172,36 @@ async def _report(model: BaseChatModel, transcript: Sequence[BaseMessage], *,
 async def run_loop(model: BaseChatModel, task: str, *, tools: Sequence[BaseTool], charter: str,
                    schema: type[BaseModel], instruction: str = REPORT_INSTRUCTION,
                    max_tool_calls: int = DEFAULT_MAX_STEPS,
-                   on_step: StepSink | None = None) -> LoopResult:
-    """Run one loop until it reports, runs out of budget, or fails."""
+                   on_step: StepSink | None = None,
+                   trajectory: TrajectoryWriter | None = None) -> LoopResult:
+    """Run one loop until it reports, runs out of budget, or fails.
+
+    With a trajectory the run is recorded as it happens: the header before the
+    first model call, every message the loop sees, and an end entry on every
+    exit - including the ones that raise - so a reader gets the run whether it
+    finished or not.
+    """
+    if trajectory is not None:
+        await trajectory.start(charter=charter, tools=tools, max_tool_calls=max_tool_calls)
+    try:
+        result = await _loop(model, task, tools=tools, charter=charter, schema=schema,
+                             instruction=instruction, max_tool_calls=max_tool_calls,
+                             on_step=on_step, trajectory=trajectory)
+    except BaseException as exc:
+        if trajectory is not None:
+            trajectory.finish_now(stopped="error", error=f"{type(exc).__name__}: {exc}",
+                                  artifact=None)
+        raise
+    if trajectory is not None:
+        await trajectory.finish(stopped=result.stopped, error=result.error,
+                                artifact=result.artifact)
+    return result
+
+
+async def _loop(model: BaseChatModel, task: str, *, tools: Sequence[BaseTool], charter: str,
+                schema: type[BaseModel], instruction: str, max_tool_calls: int,
+                on_step: StepSink | None,
+                trajectory: TrajectoryWriter | None) -> LoopResult:
     agent = build_loop_agent(model, tools, charter=charter, schema=schema,
                              max_tool_calls=max_tool_calls)
 
@@ -193,7 +228,9 @@ async def run_loop(model: BaseChatModel, task: str, *, tools: Sequence[BaseTool]
             candidate = state.get("structured_response")
             if isinstance(candidate, schema):
                 structured = candidate
-            for message in transcript[seen:]:
+            for offset, message in enumerate(transcript[seen:]):
+                if trajectory is not None:
+                    await trajectory.message(seen + offset, message)
                 record = describe(message)
                 if record is None:
                     continue
@@ -216,14 +253,24 @@ async def run_loop(model: BaseChatModel, task: str, *, tools: Sequence[BaseTool]
                           stopped="context_exhausted" if _is_context_overflow(exc) else "error",
                           error=f"{type(exc).__name__}: {exc}")
 
+    fallback: BaseModel | None = None
     if structured is None:
         try:
-            structured = await _report(model, transcript, charter=charter, schema=schema,
-                                       instruction=instruction)
+            fallback = await _report(model, transcript, charter=charter, schema=schema,
+                                     instruction=instruction)
         except Exception as exc:  # noqa: BLE001 - the report must never mask the run
             return LoopResult(steps=steps, artifact=None,
                               stopped="context_exhausted" if _is_context_overflow(exc) else "error",
                               error=f"structured output failed: {type(exc).__name__}: {exc}")
+        structured = fallback
+
+    if fallback is not None and trajectory is not None:
+        # The fallback reporter's answer is a model call the transcript never
+        # saw. Recorded, and named, so a reader can tell it from an artifact the
+        # agent reported itself - which is already in the transcript, as the
+        # report tool call that produced it.
+        await trajectory.message(len(transcript), AIMessage(
+            content=fallback.model_dump_json(), name="fallback_report"))
 
     if structured is not None:
         return LoopResult(steps=steps, artifact=structured, stopped="answered", error=None)
@@ -233,10 +280,12 @@ async def run_loop(model: BaseChatModel, task: str, *, tools: Sequence[BaseTool]
 
 async def run_agent(model: BaseChatModel, task: str, root: Path, *,
                     max_steps: int = DEFAULT_MAX_STEPS,
-                    on_step: StepSink | None = None) -> AgentRun:
+                    on_step: StepSink | None = None,
+                    trajectory: TrajectoryWriter | None = None) -> AgentRun:
     """Investigate, then report. The report is structured; the investigation is not."""
     result = await run_loop(model, task, tools=repo_tools(root), charter=CHARTER,
-                            schema=Artifact, max_tool_calls=max_steps, on_step=on_step)
+                            schema=Artifact, max_tool_calls=max_steps, on_step=on_step,
+                            trajectory=trajectory)
     artifact = result.artifact if isinstance(result.artifact, Artifact) else None
     return AgentRun(task=task, steps=result.steps, artifact=artifact,
                     stopped=result.stopped, error=result.error)

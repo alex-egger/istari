@@ -20,10 +20,17 @@ from istari.agent.provider import ProviderConfig, build_model, resolve_config
 from istari.agent.schema import StepRecord
 from istari.agent.server import serve
 from istari.agent.trace import print_step, summarise_step
+from istari.agent.trajectory import TrajectoryWriter, serving_info
 from istari.bench import fetch as fetch_mod
-from istari.cli import add_model_args, add_serving_args, exit_code, print_verdict
+from istari.cli import (
+    add_capture_args,
+    add_model_args,
+    add_serving_args,
+    exit_code,
+    print_verdict,
+)
 from istari.envfile import load as load_env_file
-from istari.results import append_record, results_path
+from istari.results import append_record, results_path, trajectories_dir
 from istari.swarm import (
     GitError,
     Journal,
@@ -51,6 +58,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--root", default=".", help="git repository the agent works in")
     add_model_args(parser)
     add_serving_args(parser)
+    add_capture_args(parser)
     parser.add_argument("--agent", default=None, help="agent name; also its worktree directory")
     parser.add_argument("--worktrees", default=None,
                         help="where worktrees live; default <root>/.worktrees")
@@ -94,10 +102,22 @@ async def _amain(argv: list[str] | None = None) -> int:
         await journal.append(JournalEntry(kind="step", agent=agent,
                                           detail=summarise_step(step), at=time.time()))
 
+    directory = trajectories_dir(args.trajectory)
+    writer: TrajectoryWriter | None = None
+
     async def build(endpoint: ProviderConfig) -> BuildRun:
+        nonlocal writer
         model = build_model(endpoint, timeout_s=args.timeout, max_retries=args.retries)
+        if directory is not None:
+            # Named for the agent rather than the task: a build's trajectory is
+            # read next to its worktree, its journal and its branch.
+            writer = TrajectoryWriter.create(
+                directory, name=f"build-{agent}", task=args.task,
+                provider=endpoint.provider, model=endpoint.model, root=worktree.path,
+                serving=serving_info(base_url=endpoint.base_url, slots=args.slots,
+                                     threads=args.threads, ctx_per_slot=args.ctx_per_slot))
         return await run_build(model, args.task, worktree.path,
-                               max_steps=args.steps, on_step=sink)
+                               max_steps=args.steps, on_step=sink, trajectory=writer)
 
     # The server is stopped before the tests run: a test command in the worktree
     # should not be competing with a 6 GB model for RAM.
@@ -115,6 +135,9 @@ async def _amain(argv: list[str] | None = None) -> int:
     verdict = await validate_change(run.artifact, worktree.path, test_cmd=test_cmd,
                                     changed=changed)
     print_verdict(run, verdict)
+    if writer is not None:
+        await writer.verdict(verdict)
+        print(f"trajectory: {writer.path}")
     failed = ", ".join(verdict.failed_names)
     await journal.append(JournalEntry(
         kind="verdict", agent=agent, at=time.time(),

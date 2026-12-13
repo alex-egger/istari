@@ -20,10 +20,16 @@ import time
 from pathlib import Path
 
 from istari.bench.models import results_dir
-from istari.cli import add_model_args, add_serving_args, exit_code, print_verdict
+from istari.cli import (
+    add_capture_args,
+    add_model_args,
+    add_serving_args,
+    exit_code,
+    print_verdict,
+)
 from istari.envfile import load as load_env_file
 from istari.harness import RunResult, open_harness
-from istari.results import append_record, read_records, results_path
+from istari.results import append_record, read_records, results_path, trajectories_dir
 from istari.tools import edit_tools, repo_tools
 
 from .provider import ProviderConfig, resolve_config
@@ -52,6 +58,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     add_model_args(p)
     add_serving_args(p,
                      ctx_help="a ~3k prompt plus a ReAct scratchpad does not fit in 4096")
+    add_capture_args(p)
     p.set_defaults(func=cmd_ask)
 
     p = sub.add_parser("chat", help="ask repeatedly against one running server")
@@ -59,6 +66,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     add_model_args(p)
     add_serving_args(p,
                      ctx_help="a ~3k prompt plus a ReAct scratchpad does not fit in 4096")
+    add_capture_args(p)
     p.set_defaults(func=cmd_chat)
 
     p = sub.add_parser("tools", help="list the tools an agent is given for a root")
@@ -77,6 +85,8 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
 def _report(task: str, config: ProviderConfig, root: Path, result: RunResult) -> None:
     """The verdict line, the artifact, and the record every run leaves behind."""
     print_verdict(result.run, result.verdict)
+    if result.trajectory is not None:
+        print(f"trajectory: {result.trajectory}")
     if result.run.artifact is not None:
         print(f"\n{result.run.artifact.model_dump_json(indent=2)}")
     append_record(
@@ -92,7 +102,7 @@ def _harness_kwargs(args: argparse.Namespace, root: Path) -> dict:
     return {"base_url": args.base_url, "root": root, "steps": args.steps,
             "slots": args.slots, "threads": args.threads,
             "ctx_per_slot": args.ctx_per_slot, "timeout_s": args.timeout,
-            "max_retries": args.retries}
+            "max_retries": args.retries, "trajectories": trajectories_dir(args.trajectory)}
 
 
 async def cmd_ask(args: argparse.Namespace) -> int:

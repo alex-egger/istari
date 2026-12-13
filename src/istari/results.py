@@ -16,6 +16,7 @@ unpatched critical vulnerabilities and its patched fork is temporary.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -77,3 +78,20 @@ def read_records[ModelT: BaseModel](path: Path, model: type[ModelT], *,
                 break
             raise ValueError(f"{path}:{number} is not a {label}: {exc}") from exc
     return out
+
+
+def trajectories_dir(enabled: bool) -> Path | None:
+    """Where trajectories go, or None when capture is off.
+
+    Off unless a front end asks, because a trajectory keeps untruncated tool
+    results and is therefore a copy of whatever the agent read. The directory
+    is bench-results/trajectories unless ISTARI_TRAJECTORY_DIR says otherwise,
+    so a training set can be written somewhere it will not be mistaken for
+    benchmark evidence.
+    """
+    if not enabled:
+        return None
+    override = os.environ.get("ISTARI_TRAJECTORY_DIR")
+    directory = Path(override).expanduser() if override else results_dir() / "trajectories"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory

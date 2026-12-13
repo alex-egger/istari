@@ -1,9 +1,9 @@
 """istari: a local-first agent swarm, measured on the machine it runs on.
 
-The console entry point dispatches to the four front ends that exist today: the
-inference benchmark, the investigator, the builder and the swarm. Each one owns
-its own parser and loads the optional .env.toml itself, so this module only has
-to choose between them.
+The console entry point dispatches to the front ends that exist today: the
+inference benchmark, the investigator, the builder, the swarm, the terminal UI
+and the tuning question set. Each one owns its own parser and loads the optional
+.env.toml itself, so this module only has to choose between them.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ commands:
   build    let an agent change a repository in its own worktree, and merge on a verdict
   swarm    run several agent tasks at once on one shared llama.cpp server
   tui      drive one agent or a whole swarm from a terminal UI
+  tune     the question set a fine-tune is measured against, and its answer keys
 
 Run 'istari <command> --help' for the options of one command."""
 
@@ -50,6 +51,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from istari.tui.cli import main as tui_main
 
         return tui_main(rest)
+    if command == "tune":
+        from istari.tune.cli import main as tune_main
+
+        return tune_main(rest)
 
     print(f"unknown command {command!r}\n\n{USAGE}", file=sys.stderr)
     return 2

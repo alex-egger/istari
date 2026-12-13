@@ -7,7 +7,7 @@ I built it so the configuration comes from measurements instead of defaults:
 which weights fit, how many slots a server should have, how much context a step
 needs, and what a model does when a read does not fit.
 
-Five commands, and the measurements that constrain them:
+Six commands, and the measurements that constrain them:
 
 - **bench** measures what this machine can serve: which weights fit, which
   models actually call tools, how throughput scales with slots, threads and
@@ -23,6 +23,10 @@ Five commands, and the measurements that constrain them:
   busy and refusing work that will not fit in one.
 - **tui** drives one agent or a whole swarm from a terminal, over the same
   harness the other commands use.
+- **tune** is the question set a fine-tune would be measured against: questions
+  about this repository whose answers are checkable facts, with a key that says
+  what a correct answer must cite, contain and avoid, and a linter that checks
+  the keys against the checkout rather than against a copy.
 
 Local is the default and needs no key. OpenAI and Anthropic are wired to the
 same code path, but they have not been exercised against the live APIs from
@@ -39,7 +43,9 @@ this repo.
 | a Textual TUI: an agent pane and a swarm pane over one shared server | |
 | a timeout and retries on every request, so a hung server ends a run | |
 | worktrees, an append-only journal, and a merge queue that never moves your branch | |
-| 298 tests, CI on 3.13, 3.14 and 3.15, ruff and ty clean | |
+| opt-in trajectory capture for every front end, with secrets withheld and the withholding recorded | a training run: no SFT, DPO or GRPO has been done |
+| a 78-question set about this repository, with deterministic answer keys and a linter for them | a judge for the answers a key cannot decide |
+| 377 tests, CI on 3.13, 3.14 and 3.15, ruff and ty clean | |
 
 ## Install
 
@@ -175,6 +181,57 @@ its name. Your checkout and `main` are never moved: merging the integration
 branch stays your decision. A run that fails leaves its worktree in place so you
 can read what the agent did.
 
+## Keep what a run did
+
+A run record is a verdict with the evidence trimmed: tool results are cut to 500
+characters and the transcript is dropped. That is the right shape for a results
+file and the wrong shape for anything that wants to learn from a run, so
+`--trajectory` writes a second file beside it:
+
+```
+istari agent "Which module defines the artifact contract?" --root . --trajectory
+```
+
+One JSONL file per run, under `bench-results/trajectories/` or
+`$ISTARI_TRAJECTORY_DIR`: the charter and the tool schemas the model was shown,
+every message the loop saw with nothing truncated, how the run ended, and the
+verdict that judged it. It is append-only and fsynced per entry, so a run that
+dies still leaves the steps before it died, and a cancelled run gets its end
+entry written on the way out. `agent`, `build`, `swarm` and `tui` all take the
+flag; a front end that is not given it writes exactly the bytes it wrote before.
+
+A trajectory keeps whole tool results, so it is a copy of whatever the agent
+read. That is why it is opt-in, gitignored and redacted: content read from a
+dotenv, a private key or a `.pem`/`.key`/`.p12`/`.pfx` file is replaced with a
+placeholder, search hits inside one are dropped, and values written into one are
+withheld from the tool call that carried them. What was withheld is recorded
+rather than silent - the entry lists the paths, and the end of the run lists
+every path it touched - so a run that touched secrets can be recognised and kept
+out of a training set. The model still sees those files; only the record is
+withheld.
+
+## The question set
+
+```
+istari tune tasks
+istari tune tasks --check --root .
+```
+
+78 questions about this repository whose answers are facts a reader can check:
+what the default tool-call budget is, which directories a search skips, why the
+charter is byte-identical on every step - and four whose answer is that there is
+no such thing, which is the only way to measure a model that invents one.
+
+Each question carries a key: the paths an answer must cite, the strings it must
+contain, alternatives it must match one of, strings it must avoid, and whether it
+has to say there is none. `check_answer` judges an artifact against a key without
+reading a file or calling a model, so the same answer scores the same on every
+machine. `--check` runs the other half and lints every key against the checkout,
+so a key that names a file this repository no longer has, or requires a string no
+cited file contains, fails before anything is measured with it. Matching folds
+case, underscores and whitespace and matches whole words: an identifier may be
+written the way a sentence writes it, while `8` is still not satisfied by `8192`.
+
 ## How the agent is built
 
 - `langchain.agents.create_agent` with `system_prompt` set to our charter, so
@@ -217,7 +274,10 @@ it asserts the harness reports what the server did rather than what the client
 hoped for. The agent suite runs the real loop, tools and validator against a
 scripted model. The front ends run against a fake harness, so the TUI is tested
 without a model, a server or a terminal, and the timeout and retry tests run
-against the fake llama-server over a real socket.
+against the fake llama-server over a real socket. The trajectory suite runs the
+real loop against a scripted model and reads the file back, including the runs
+that die or are cancelled; the question-set suite lints the shipped set against
+this repository, so a key that goes stale fails here rather than in a measurement.
 
 ## Known limits
 
@@ -231,6 +291,13 @@ against the fake llama-server over a real socket.
   check and the test command are the only limits on it.
 - Agent, build and swarm records are gitignored: they contain file contents
   from the run. They are written to `bench-results/`, or `$ISTARI_RESULTS_DIR`.
+  Trajectories are gitignored for the same reason and written to
+  `bench-results/trajectories/`, or `$ISTARI_TRAJECTORY_DIR`.
+- Trajectory redaction is by path, not by pattern: a secret the model copies out
+  of a redacted file and into its own summary is still in the trajectory.
+- The question set covers this repository only, and 78 questions is a small
+  yardstick. It is the thing a later training step is measured against, not a
+  benchmark in its own right.
 - A long task will exhaust the slot. The run stops as `context_exhausted`
   instead of failing obscurely, but nothing trims or summarises the transcript
   yet; raise `--ctx-per-slot` for longer work.

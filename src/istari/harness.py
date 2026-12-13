@@ -15,7 +15,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -31,6 +31,7 @@ from istari.agent.provider import (
 from istari.agent.react import DEFAULT_MAX_STEPS, run_agent
 from istari.agent.schema import AgentRun, StepRecord
 from istari.agent.server import serve
+from istari.agent.trajectory import TrajectoryWriter, serving_info
 from istari.agent.validate import Verdict, validate_artifact
 from istari.bench import fetch as fetch_mod
 from istari.swarm.journal import Journal
@@ -44,10 +45,15 @@ FinishSink = Callable[[TaskResult], Awaitable[None] | None]
 
 @dataclass(frozen=True, slots=True)
 class RunResult:
-    """One investigation, and what the validator made of it."""
+    """One investigation, and what the validator made of it.
+
+    trajectory is where the run was recorded, and is None when capture was off -
+    which is the default, so a front end that never asks for one is unaffected.
+    """
 
     run: AgentRun
     verdict: Verdict
+    trajectory: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +63,7 @@ class SwarmResult:
     results: list[TaskResult]
     runs: dict[str, AgentRun]
     verdicts: dict[str, Verdict]
+    trajectories: dict[str, Path] = field(default_factory=dict)
 
 
 class HarnessLike(Protocol):
@@ -80,20 +87,42 @@ class Harness:
     """A reachable model, a root to read, and the two things a front end asks of it."""
 
     def __init__(self, config: ProviderConfig, model: BaseChatModel, root: Path, *,
-                 steps: int = DEFAULT_MAX_STEPS, slots: int = 4,
-                 ctx_per_slot: int = 8192, journal: Journal | None = None) -> None:
+                 steps: int = DEFAULT_MAX_STEPS, slots: int = 4, threads: int = 12,
+                 ctx_per_slot: int = 8192, journal: Journal | None = None,
+                 trajectories: Path | None = None) -> None:
         self.config = config
         self.model = model
         self.root = Path(root).resolve()
         self.steps = steps
         self.slots = slots
+        self.threads = threads
         self.ctx_per_slot = ctx_per_slot
         self.journal = journal
+        self.trajectories = trajectories
+
+    def _writer(self, name: str, task: str, root: Path) -> TrajectoryWriter | None:
+        """A trajectory for one run, or None when capture is off."""
+        if self.trajectories is None:
+            return None
+        return TrajectoryWriter.create(
+            self.trajectories, name=name, task=task, provider=self.config.provider,
+            model=self.config.model, root=root,
+            serving=serving_info(base_url=self.config.base_url, slots=self.slots,
+                                 threads=self.threads, ctx_per_slot=self.ctx_per_slot))
 
     async def ask(self, task: str, *, on_step: StepSink | None = None) -> RunResult:
         """Investigate one question, then validate the answer against the filesystem."""
-        run = await run_agent(self.model, task, self.root, max_steps=self.steps, on_step=on_step)
-        return RunResult(run=run, verdict=validate_artifact(run.artifact, self.root))
+        writer = self._writer("agent", task, self.root)
+        run = await run_agent(self.model, task, self.root, max_steps=self.steps,
+                              on_step=on_step, trajectory=writer)
+        verdict = validate_artifact(run.artifact, self.root)
+        if writer is not None:
+            # The verdict is the harness's rather than the loop's, so it is
+            # written here: a trajectory that ended before the judge spoke would
+            # be missing the half that decides whether the run was any good.
+            await writer.verdict(verdict)
+        return RunResult(run=run, verdict=verdict,
+                         trajectory=writer.path if writer is not None else None)
 
     async def swarm(self, tasks: Sequence[str], *, on_step: TaskStepSink | None = None,
                     on_start: StartSink | None = None,
@@ -112,6 +141,7 @@ class Harness:
 
         runs: dict[str, AgentRun] = {}
         verdicts: dict[str, Verdict] = {}
+        trajectories: dict[str, Path] = {}
 
         async def sink(task_id: str, step: StepRecord) -> None:
             if on_step is None:
@@ -122,10 +152,15 @@ class Harness:
 
         async def runner(task: Task) -> Outcome:
             """One agent: investigate, then let the validator decide."""
+            writer = self._writer(f"swarm-{task.id}", task.prompt, Path(task.root))
             run = await run_agent(self.model, task.prompt, Path(task.root),
                                   max_steps=self.steps,
-                                  on_step=lambda step: sink(task.id, step))
+                                  on_step=lambda step: sink(task.id, step),
+                                  trajectory=writer)
             verdict = validate_artifact(run.artifact, Path(task.root))
+            if writer is not None:
+                await writer.verdict(verdict)
+                trajectories[task.id] = writer.path
             runs[task.id] = run
             verdicts[task.id] = verdict
             if run.stopped != "answered":
@@ -136,7 +171,8 @@ class Harness:
             return Outcome(state="answered", detail="verdict PASS")
 
         results = await scheduler.run(runner, on_start=on_start, on_finish=on_finish)
-        return SwarmResult(results=results, runs=runs, verdicts=verdicts)
+        return SwarmResult(results=results, runs=runs, verdicts=verdicts,
+                          trajectories=trajectories)
 
 
 @asynccontextmanager
@@ -146,6 +182,7 @@ async def open_harness(config: ProviderConfig, *, base_url: str | None = None,
                        timeout_s: float = DEFAULT_TIMEOUT_S,
                        max_retries: int = DEFAULT_MAX_RETRIES,
                        journal: Journal | None = None,
+                       trajectories: Path | None = None,
                        model_factory: Callable[[ProviderConfig], BaseChatModel] | None = None,
                        ) -> AsyncGenerator[Harness]:
     """A harness for the length of the block; any server it starts stops on the way out.
@@ -164,7 +201,9 @@ async def open_harness(config: ProviderConfig, *, base_url: str | None = None,
                          ctx_per_slot=ctx_per_slot) as url:
             local = resolve_config("local", config.model, url)
             yield Harness(local, build(local), resolved, steps=steps, slots=slots,
-                          ctx_per_slot=ctx_per_slot, journal=journal)
+                          threads=threads, ctx_per_slot=ctx_per_slot, journal=journal,
+                          trajectories=trajectories)
     else:
         yield Harness(config, build(config), resolved, steps=steps, slots=slots,
-                      ctx_per_slot=ctx_per_slot, journal=journal)
+                      threads=threads, ctx_per_slot=ctx_per_slot, journal=journal,
+                      trajectories=trajectories)

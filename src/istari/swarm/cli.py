@@ -17,10 +17,10 @@ from istari.agent.provider import resolve_config
 from istari.agent.record import RunRecord
 from istari.agent.schema import StepRecord
 from istari.agent.trace import print_step, summarise_step
-from istari.cli import add_model_args, add_serving_args
+from istari.cli import add_capture_args, add_model_args, add_serving_args
 from istari.envfile import load as load_env_file
 from istari.harness import Harness, open_harness
-from istari.results import append_record, results_path
+from istari.results import append_record, results_path, trajectories_dir
 
 from .journal import Journal, JournalEntry
 from .scheduler import Task, TaskResult
@@ -33,6 +33,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     add_model_args(parser, steps_help="tool-call budget per task")
     add_serving_args(parser,
                      slots_help="agents in flight at once; the server is started with the same count")
+    add_capture_args(parser)
     return parser.parse_args(argv)
 
 
@@ -55,6 +56,9 @@ async def _run(args: argparse.Namespace, journal: Journal, harness: Harness) -> 
         verdict = outcome.verdicts.get(result.task.id)
         mark = "PASS" if verdict is not None and verdict.passed else "FAIL"
         print(f"{result.task.id:<10} {result.task.state:<9} {mark}  {result.task.prompt[:60]}")
+        path = outcome.trajectories.get(result.task.id)
+        if path is not None:
+            print(f"trajectory: {result.task.id} {path}")
 
     config = harness.config
     out = results_path(f"swarm-{config.provider}-{config.model}.jsonl")
@@ -80,7 +84,8 @@ async def _amain(argv: list[str] | None = None) -> int:
     async with open_harness(config, base_url=args.base_url, root=root, steps=args.steps,
                             slots=args.slots, threads=args.threads,
                             ctx_per_slot=args.ctx_per_slot, timeout_s=args.timeout,
-                            max_retries=args.retries, journal=journal) as harness:
+                            max_retries=args.retries, journal=journal,
+                            trajectories=trajectories_dir(args.trajectory)) as harness:
         if config.provider == "local" and not args.base_url:
             # One server for every task: the measurement that sizes the whole swarm.
             print(f"provider=local model={config.model} slots={args.slots} "

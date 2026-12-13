@@ -49,6 +49,13 @@ def add_serving_args(parser: argparse.ArgumentParser, *, slots_help: str | None 
     parser.add_argument("--ctx-per-slot", type=int, default=8192, help=ctx_help)
 
 
+def add_capture_args(parser: argparse.ArgumentParser) -> None:
+    """Whether to keep what a run did, for a reader that was not there."""
+    parser.add_argument("--trajectory", action="store_true",
+                        help="write each run's full trajectory under bench-results/trajectories "
+                             "(or $ISTARI_TRAJECTORY_DIR); keeps untruncated tool results")
+
+
 def print_verdict(run: Run, verdict: Verdict) -> None:
     """Why the run stopped, and what the validator decided."""
     print(f"\nstopped: {run.stopped}")

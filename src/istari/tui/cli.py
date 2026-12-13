@@ -6,9 +6,10 @@ import argparse
 from pathlib import Path
 
 from istari.agent.provider import resolve_config
-from istari.cli import add_model_args, add_serving_args
+from istari.cli import add_capture_args, add_model_args, add_serving_args
 from istari.envfile import load as load_env_file
 from istari.harness import open_harness
+from istari.results import trajectories_dir
 
 from .app import IstariApp
 
@@ -19,6 +20,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     add_model_args(parser, steps_help="tool-call budget per task")
     add_serving_args(parser,
                      slots_help="agents in flight at once; the server is started with the same count")
+    add_capture_args(parser)
     return parser.parse_args(argv)
 
 
@@ -32,7 +34,8 @@ def main(argv: list[str] | None = None) -> int:
         return open_harness(config, base_url=args.base_url, root=root, steps=args.steps,
                             slots=args.slots, threads=args.threads,
                             ctx_per_slot=args.ctx_per_slot, timeout_s=args.timeout,
-                            max_retries=args.retries)
+                            max_retries=args.retries,
+                            trajectories=trajectories_dir(args.trajectory))
 
     IstariApp(opener).run()
     return 0

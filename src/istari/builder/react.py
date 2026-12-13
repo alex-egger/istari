@@ -14,6 +14,7 @@ from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 
 from istari.agent.react import DEFAULT_MAX_STEPS, StepSink, build_loop_agent, run_loop
+from istari.agent.trajectory import TrajectoryWriter
 from istari.tools import edit_tools, repo_tools
 
 from .charter import BUILDER_CHARTER, REPORT_INSTRUCTION
@@ -29,12 +30,13 @@ def build_agent(model: BaseChatModel, tools: list[BaseTool], *,
 
 async def run_build(model: BaseChatModel, task: str, root: Path, *,
                     max_steps: int = DEFAULT_MAX_STEPS,
-                    on_step: StepSink | None = None) -> BuildRun:
+                    on_step: StepSink | None = None,
+                    trajectory: TrajectoryWriter | None = None) -> BuildRun:
     """Change the worktree at root, then report what changed."""
     result = await run_loop(model, task, tools=[*repo_tools(root), *edit_tools(root)],
                             charter=BUILDER_CHARTER, schema=ChangeArtifact,
                             instruction=REPORT_INSTRUCTION, max_tool_calls=max_steps,
-                            on_step=on_step)
+                            on_step=on_step, trajectory=trajectory)
     artifact = result.artifact if isinstance(result.artifact, ChangeArtifact) else None
     return BuildRun(task=task, steps=result.steps, artifact=artifact,
                     stopped=result.stopped, error=result.error)
