@@ -209,6 +209,83 @@ async def test_a_scheduler_without_a_journal_writes_nothing(tmp_path: Path) -> N
     assert not (tmp_path / "journal.jsonl").exists()
 
 
+async def test_a_refused_batch_leaves_nothing_queued_or_journalled(tmp_path: Path) -> None:
+    journal = Journal(tmp_path / "journal" / "journal.jsonl")
+    scheduler = Scheduler(slots=2, ctx_per_slot=4096, scratchpad_tokens=2048, journal=journal)
+    await scheduler.submit(_task(0, tmp_path))
+    too_big = _task(2, tmp_path, prompt="x" * 20_000)
+
+    with pytest.raises(ValueError, match="needs about"):
+        await scheduler.submit_many([_task(1, tmp_path), too_big])
+
+    entries = await journal.entries()
+    assert [entry.agent for entry in entries] == ["task-0"]
+    assert (await scheduler.next()) is not None
+    assert await scheduler.next() is None
+    await scheduler.submit(_task(1, tmp_path))
+
+
+async def test_a_raising_start_sink_still_finishes_the_task(tmp_path: Path) -> None:
+    scheduler = Scheduler(slots=1)
+    await scheduler.submit(_task(1, tmp_path))
+
+    async def on_start(task: Task) -> None:
+        raise RuntimeError("the display broke")
+
+    (result,) = await scheduler.run(_answered, on_start=on_start)
+
+    assert result.task.state == "failed"
+    assert "on_start failed" in result.detail and "the display broke" in result.detail
+    assert scheduler.results == [result]
+    with pytest.raises(ValueError, match="not running"):
+        await scheduler.finish("task-1", Outcome(state="answered"))
+
+
+async def test_a_raising_finish_sink_does_not_wedge_the_scheduler(tmp_path: Path) -> None:
+    scheduler = Scheduler(slots=1)
+    await scheduler.submit(_task(1, tmp_path))
+    await scheduler.submit(_task(2, tmp_path))
+
+    async def on_finish(result: TaskResult) -> None:
+        if result.task.id == "task-1":
+            raise RuntimeError("the display broke")
+
+    results = await scheduler.run(_answered, on_finish=on_finish)
+
+    states = {result.task.id: (result.task.state, result.detail) for result in results}
+    assert states["task-1"][0] == "failed"
+    assert "on_finish failed" in states["task-1"][1] and "the display broke" in states["task-1"][1]
+    assert states["task-2"][0] == "answered"
+    assert len(scheduler.results) == 2
+
+
+async def test_a_cancelled_run_records_the_in_flight_task_and_keeps_the_queue(tmp_path: Path) -> None:
+    scheduler = Scheduler(slots=1)
+    await scheduler.submit(_task(1, tmp_path))
+    await scheduler.submit(_task(2, tmp_path))
+    started = asyncio.Event()
+
+    async def runner(task: Task) -> Outcome:
+        started.set()
+        await asyncio.Event().wait()
+        return Outcome(state="answered")
+
+    run_task = asyncio.create_task(scheduler.run(runner))
+    await started.wait()
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+
+    (result,) = scheduler.results
+    assert result.task.id == "task-1"
+    assert result.task.state == "failed"
+    assert "cancelled" in result.detail
+    with pytest.raises(ValueError, match="not running"):
+        await scheduler.finish("task-1", Outcome(state="answered"))
+    next_task = await scheduler.next()
+    assert next_task is not None and next_task.id == "task-2"
+
+
 # ---------- the real loop, through the scheduler ----------
 
 

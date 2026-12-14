@@ -17,7 +17,7 @@ import asyncio
 import inspect
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Final, Literal
 
@@ -127,17 +127,10 @@ class Scheduler:
         return (estimate_tokens(self.charter) + estimate_tokens(prompt)
                 + self.overhead_tokens + self.scratchpad_tokens)
 
-    async def submit(self, task: Task) -> None:
-        """Queue a task.
-
-        Refuses one whose prompt plus scratchpad cannot fit a slot, rather than
-        discovering it as a context overflow mid-run. Also refuses a duplicate
-        id, a task that is not pending, and a root that is not a directory:
-        all three are cheap to refuse and expensive to discover later.
-        """
+    def _check_admissible(self, task: Task, seen: set[str]) -> None:
         if task.state != "pending":
             raise ValueError(f"task {task.id!r} is {task.state}, not pending")
-        if task.id in self._seen:
+        if task.id in seen:
             raise ValueError(f"task {task.id!r} was already submitted")
         if not Path(task.root).is_dir():
             raise ValueError(f"task {task.id!r} has no directory at {task.root!r}")
@@ -150,9 +143,37 @@ class Scheduler:
                 f"{estimate_tokens(task.prompt)} prompt + {self.overhead_tokens} schemas and output + "
                 f"{self.scratchpad_tokens} scratchpad); "
                 "shorten the prompt or raise the context per slot")
-        self._seen.add(task.id)
-        self._queue.append(task)
-        await self._journal(task.id, f"queued: {task.prompt[:120]}")
+
+    async def submit(self, task: Task) -> None:
+        """Queue a task.
+
+        Refuses one whose prompt plus scratchpad cannot fit a slot, rather than
+        discovering it as a context overflow mid-run. Also refuses a duplicate
+        id, a task that is not pending, and a root that is not a directory:
+        all three are cheap to refuse and expensive to discover later.
+        """
+        await self.submit_many([task])
+
+    async def submit_many(self, tasks: Sequence[Task]) -> None:
+        """Admit a whole batch before queueing or journaling any of it.
+
+        Validating as we append leaves the earlier tasks queued or journalled
+        when a later one is refused, so a caller learns about the bad task only
+        after a partial batch exists. Every task is checked against the same
+        snapshot first, then the whole batch is committed to the queue.
+        """
+        batch = list(tasks)
+        if not batch:
+            return
+        admitted = set(self._seen)
+        for task in batch:
+            self._check_admissible(task, admitted)
+            admitted.add(task.id)
+        for task in batch:
+            self._seen.add(task.id)
+        self._queue.extend(batch)
+        for task in batch:
+            await self._journal(task.id, f"queued: {task.prompt[:120]}")
 
     # ---------- dispatch ----------
 
@@ -171,16 +192,26 @@ class Scheduler:
         await self._journal(task.id, "started")
         return task
 
-    async def finish(self, task_id: str, outcome: Outcome) -> TaskResult:
-        """Record what came back for a running task."""
-        task = self._running.pop(task_id, None)
-        if task is None:
-            raise ValueError(f"task {task_id!r} is not running")
+    def _complete(self, task: Task, outcome: Outcome) -> TaskResult:
+        """Record the result and give the slot back, before any await can fail."""
+        if self._running.pop(task.id, None) is None:
+            raise ValueError(f"task {task.id!r} is not running")
         result = TaskResult(task=task.model_copy(update={"state": outcome.state}),
                             detail=outcome.detail)
-        self._results[task_id] = result
+        self._results[task.id] = result
+        return result
+
+    async def _journal_outcome(self, task_id: str, outcome: Outcome) -> None:
         await self._journal(task_id, f"{outcome.state}: {outcome.detail}"
                             if outcome.detail else outcome.state)
+
+    async def finish(self, task_id: str, outcome: Outcome) -> TaskResult:
+        """Record what came back for a running task."""
+        task = self._running.get(task_id)
+        if task is None:
+            raise ValueError(f"task {task_id!r} is not running")
+        result = self._complete(task, outcome)
+        await self._journal_outcome(task_id, outcome)
         return result
 
     async def run(self, runner: TaskRunner, *, on_start: StartSink | None = None,
@@ -202,18 +233,61 @@ class Scheduler:
         workers = [asyncio.create_task(worker())
                    for _ in range(min(self.slots, len(self._queue)))]
         if workers:
-            await asyncio.gather(*workers)
+            try:
+                await asyncio.gather(*workers)
+            except BaseException:
+                # Cancel the rest and let each in-flight task record its
+                # cancellation before the error leaves run().
+                for worker in workers:
+                    worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                raise
         return [self._results[task_id] for task_id in order if task_id in self._results]
+
+    async def _outcome(self, task: Task, runner: TaskRunner,
+                       on_start: StartSink | None) -> Outcome:
+        try:
+            await _emit(on_start, task)
+        except Exception as exc:  # noqa: BLE001 - a failed sink is this task failing
+            return Outcome(state="failed",
+                           detail=f"on_start failed: {type(exc).__name__}: {exc}")
+        try:
+            return await runner(task)
+        except Exception as exc:  # noqa: BLE001 - one agent failing must not stop the swarm
+            return Outcome(state="failed", detail=f"{type(exc).__name__}: {exc}")
+
+    async def _finish_cancelled(self, task: Task, on_finish: FinishSink | None) -> None:
+        running = self._running.get(task.id)
+        if running is None:
+            return
+        outcome = Outcome(state="failed", detail="cancelled")
+        result = self._complete(running, outcome)
+        try:
+            await self._journal_outcome(task.id, outcome)
+            await _emit(on_finish, result)
+        except Exception:  # noqa: BLE001 - cancellation is the error that matters here
+            pass
 
     async def _run_one(self, task: Task, runner: TaskRunner, on_start: StartSink | None,
                        on_finish: FinishSink | None) -> None:
-        await _emit(on_start, task)
         try:
-            outcome = await runner(task)
-        except Exception as exc:  # noqa: BLE001 - one agent failing must not stop the swarm
-            outcome = Outcome(state="failed", detail=f"{type(exc).__name__}: {exc}")
-        result = await self.finish(task.id, outcome)
-        await _emit(on_finish, result)
+            outcome = await self._outcome(task, runner, on_start)
+        except asyncio.CancelledError:
+            await self._finish_cancelled(task, on_finish)
+            raise
+        result = self._complete(task, outcome)
+        await self._journal_outcome(task.id, outcome)
+        try:
+            await _emit(on_finish, result)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a late sink failure still must not wedge a slot
+            failure = Outcome(state="failed",
+                              detail=f"on_finish failed: {type(exc).__name__}: {exc}")
+            failed = TaskResult(task=result.task.model_copy(update={"state": failure.state}),
+                                detail=failure.detail)
+            self._results[task.id] = failed
+            await self._journal_outcome(task.id, failure)
 
     @property
     def results(self) -> list[TaskResult]:
