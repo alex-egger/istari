@@ -28,6 +28,7 @@ PROVENANCE_KEYS: tuple[str, ...] = (
     "seed",
     "weight_sha256",
     "hardware",
+    "ctx_per_slot",
 )
 
 
@@ -69,6 +70,9 @@ def for_cell(cfg: ServerConfig, *, warmup: int, repeats: int, seed: int,
         "seed": seed,
         "weight_sha256": weight_sha256(model),
         "hardware": hardware_fingerprint(),
+        # Appended last so context size is part of a topology row's identity
+        # too; cells already carried total context as `ctx_total`.
+        "ctx_per_slot": cfg.ctx_per_slot,
     }
 
 

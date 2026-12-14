@@ -26,10 +26,12 @@ def write_jsonl(path: Path, cells: list[dict]) -> None:
     path.write_text("".join(json.dumps(c) + "\n" for c in cells))
 
 
-def write_verdict(results: Path, model: str, verdict: str, at: float, slots: int = 4) -> None:
+def write_verdict(results: Path, model: str, verdict: str, at: float, slots: int = 4,
+                  **extra) -> None:
     """A gate result at the slot count the cell() fixture measures at."""
-    (results / f"verify-{model}-np{slots}.json").write_text(
-        json.dumps({"model": model, "slots": slots, "verdict": verdict, "at": at}))
+    doc = {"model": model, "slots": slots, "verdict": verdict, "at": at}
+    doc.update(extra)
+    (results / f"verify-{model}-np{slots}.json").write_text(json.dumps(doc))
 
 
 def topology_row(model="m", instances=2, per=2, concurrency=4, out=15.7, rss=11.0,
@@ -78,7 +80,8 @@ def test_verdicts_ignore_untagged_files_and_keep_the_newest_per_config(tmp_path)
     write_verdict(tmp_path, "m", "pass", at=300.0, slots=4)
     # The pre-np generation, which must not be read at all.
     (tmp_path / "verify-m.json").write_text(json.dumps({"model": "m", "verdict": "pass", "at": 999.0}))
-    by_slots = report.load_verdicts(tmp_path)["m"]
+    by_config = report.load_verdicts(tmp_path)["m"]
+    by_slots = {cfg.slots: verdict for cfg, verdict in by_config.items()}
     assert sorted(by_slots) == [1, 4]
     assert by_slots[1]["verdict"] == "pass"
     assert by_slots[4]["verdict"] == "pass", "the newest np4 verdict must win"
@@ -88,7 +91,9 @@ def test_a_verdict_without_its_slots_in_the_document_still_finds_its_slot_count(
     """The files written before cmd_verify recorded slots must still be read."""
     (tmp_path / "verify-m-np2.json").write_text(
         json.dumps({"model": "m", "verdict": "pass", "at": 1.0}))
-    assert report.load_verdicts(tmp_path)["m"][2]["verdict"] == "pass"
+    by_config = report.load_verdicts(tmp_path)["m"]
+    assert [cfg.slots for cfg in by_config] == [2]
+    assert next(iter(by_config.values()))["verdict"] == "pass"
 
 
 def test_best_cell_picks_the_highest_throughput():
@@ -142,6 +147,25 @@ def test_cells_that_differ_in_how_they_were_served_are_not_duplicates():
     assert len(kept) == 5, "a different KV cache, thread count, context or machine is not a re-run"
 
 
+def test_cells_that_differ_only_in_flash_attn_weight_or_ctx_per_slot_are_not_duplicates():
+    served = {"flash_attn": "on", "weight_sha256": "a" * 64, "ctx_per_slot": 4096}
+    kept = report.dedupe_newest([
+        cell(**served),
+        cell(**{**served, "flash_attn": "off"}),
+        cell(**{**served, "weight_sha256": "b" * 64}),
+        cell(**{**served, "ctx_per_slot": 8192}),
+    ])
+    assert len(kept) == 4, "each defining field is part of the measured configuration"
+
+
+def test_topology_rows_at_different_context_sizes_are_not_duplicates():
+    kept = report.dedupe_newest([
+        topology_row(topology="2x2", ctx_per_slot=4096, at=1.0),
+        topology_row(topology="2x2", ctx_per_slot=8192, at=2.0),
+    ])
+    assert len(kept) == 2
+
+
 def test_a_repeated_configuration_reports_its_spread(tmp_path):
     write_jsonl(tmp_path / "m.jsonl", [cell(out=11.97, at=1.0), cell(out=6.54, at=2.0)])
 
@@ -190,6 +214,92 @@ def test_recommend_calls_an_unmatched_configuration_unverified(tmp_path):
     write_verdict(tmp_path, "m", "pass", at=100.0, slots=1)
     lines = report.recommend(report.rank(tmp_path))
     assert any("unverified: m" in line for line in lines)
+
+
+FULL_CONFIG = {
+    "ctx_per_slot": 4096,
+    "threads": 12,
+    "kv_quant": "f16",
+    "flash_attn": None,
+    "weight_sha256": "a" * 64,
+}
+
+
+def test_a_verdict_at_another_server_config_leaves_the_cell_unknown(tmp_path):
+    write_verdict(tmp_path, "m", "pass", at=100.0, slots=4, **FULL_CONFIG)
+    write_jsonl(tmp_path / "m.jsonl", [
+        cell(model="m", slots=4, **{**FULL_CONFIG, "kv_quant": "q8_0"}),
+    ])
+    row = report.rank(tmp_path)[0]
+    assert row.verdict == "unknown"
+    assert any("kv_quant f16" in note and "kv_quant q8_0" in note
+               for note in row.notes), "the note must name the configuration that has a verdict"
+
+
+def test_a_topology_row_is_unknown_against_a_single_server_verdict(tmp_path):
+    config = {"ctx_per_slot": 4096, "threads": 6, "kv_quant": "f16",
+              "flash_attn": None, "weight_sha256": "a" * 64}
+    write_verdict(tmp_path, "m", "pass", at=100.0, slots=4, **config)
+    write_jsonl(tmp_path / "m-scale.jsonl", [
+        topology_row(model="m", instances=2, per=2, topology="2x2",
+                     threads_per_instance=6, ctx_per_slot=4096,
+                     kv_quant="f16", flash_attn=None, weight_sha256="a" * 64, at=1.0),
+    ])
+    row = report.rank(tmp_path)[0]
+    assert row.slots == 4
+    assert row.verdict == "unknown"
+    assert any("not topology 2x2" in note for note in row.notes)
+
+
+def test_a_topology_row_matches_a_verdict_recorded_for_that_topology(tmp_path):
+    doc = {"model": "m", "slots": 4, "topology": "2x2", "instances": 2,
+           "slots_per_instance": 2, "ctx_per_slot": 4096, "threads": 6,
+           "kv_quant": "f16", "flash_attn": None, "weight_sha256": "a" * 64,
+           "verdict": "pass", "at": 100.0}
+    (tmp_path / "verify-m-np4.json").write_text(json.dumps(doc))
+    write_jsonl(tmp_path / "m-scale.jsonl", [
+        topology_row(model="m", instances=2, per=2, topology="2x2",
+                     threads_per_instance=6, ctx_per_slot=4096,
+                     kv_quant="f16", flash_attn=None, weight_sha256="a" * 64, at=1.0),
+    ])
+    assert report.rank(tmp_path)[0].verdict == "pass"
+
+
+def test_verdicts_at_different_configurations_both_survive_load(tmp_path):
+    for name, kv, verdict, at in [
+        ("verify-m-np4-f16.json", "f16", "pass", 100.0),
+        ("verify-m-np4-q8.json", "q8_0", "fail", 200.0),
+    ]:
+        doc = {"model": "m", "slots": 4, "ctx_per_slot": 4096, "threads": 12,
+               "kv_quant": kv, "flash_attn": None, "weight_sha256": "a" * 64,
+               "verdict": verdict, "at": at}
+        (tmp_path / name).write_text(json.dumps(doc))
+    by_config = report.load_verdicts(tmp_path)["m"]
+    assert len(by_config) == 2
+    assert {cfg.kv_quant: data["verdict"] for cfg, data in by_config.items()} == {
+        "f16": "pass", "q8_0": "fail"}
+
+
+def test_an_old_verdict_missing_flash_attn_does_not_cover_a_cell_that_records_it(tmp_path):
+    old = {"ctx_per_slot": 4096, "threads": 12, "kv_quant": "f16",
+           "weight_sha256": "a" * 64}
+    write_verdict(tmp_path, "m", "pass", at=100.0, slots=4, **old)
+    write_jsonl(tmp_path / "m.jsonl", [
+        cell(model="m", slots=4, **old, flash_attn="on"),
+    ])
+    row = report.rank(tmp_path)[0]
+    assert row.verdict == "unknown"
+    assert any("flash_attn on" in note for note in row.notes)
+
+
+def test_an_old_verdict_missing_flash_attn_still_covers_a_cell_with_none(tmp_path):
+    old = {"ctx_per_slot": 4096, "threads": 12, "kv_quant": "f16",
+           "weight_sha256": "a" * 64}
+    write_verdict(tmp_path, "m", "pass", at=100.0, slots=4, **old)
+    write_jsonl(tmp_path / "m.jsonl", [
+        cell(model="m", slots=4, **old, flash_attn=None),
+    ])
+    assert report.rank(tmp_path)[0].verdict == "pass"
 
 
 # ---------- a usable cell is the one that ranks ----------

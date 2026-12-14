@@ -13,8 +13,8 @@ import time
 from istari.results import results_path, write_json
 
 from .. import fetch as fetch_mod
+from .. import provenance, toolcall
 from .. import server as server_mod
-from .. import toolcall
 
 # 0 pass, 1 fail, 2 inconclusive - so a pipeline can retry rather than delete.
 EXIT_CODES = {"pass": 0, "fail": 1, "inconclusive": 2}
@@ -45,6 +45,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "threads": args.threads,
         "kv_quant": args.kv_quant,
         "flash_attn": args.flash_attn,
+        "weight_sha256": provenance.weight_sha256(args.model),
         "verdict": result,
         "repeats": args.repeats,
         "threshold": args.threshold,

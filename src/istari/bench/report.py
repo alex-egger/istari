@@ -66,6 +66,25 @@ class Shape:
     note: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class GateConfig:
+    """The server configuration a gate verdict or a cell records.
+
+    Missing fields normalise to None: an older file that never recorded a field
+    cannot be shown to match a cell that recorded a value for it, while a cell
+    recording the default (a null flash-attn, for one) still matches a file
+    that recorded none either.
+    """
+
+    slots: int
+    ctx_per_slot: int | None = None
+    threads: int | None = None
+    kv_quant: str | None = None
+    flash_attn: str | None = None
+    weight_sha256: str | None = None
+    topology: tuple[str | None, int | None, int | None] | None = None
+
+
 CELL_MARKERS: Final[frozenset[str]] = frozenset(
     {"output_tok_s", "completed_per_min", "ttft_p50_s", "wall_s", "requests"}
 )
@@ -138,7 +157,10 @@ def _identity(cell: dict) -> tuple:
         cell.get("threads"),
         cell.get("threads_per_instance"),
         cell.get("ctx_total"),
+        cell.get("ctx_per_slot"),
         cell.get("kv_quant"),
+        cell.get("flash_attn"),
+        cell.get("weight_sha256"),
         cell.get("hardware"),
     )
 
@@ -182,47 +204,148 @@ def _verdict_slots(path: Path, data: dict) -> int:
         return 0
 
 
-def load_verdicts(results: Path) -> dict[str, dict[int, dict]]:
-    """Newest gate result per model *and slot count*.
+def _optional_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _ctx_per_slot(source: dict, slots: int) -> int | None:
+    """Context per slot, explicitly recorded or derived from total context."""
+    recorded = _optional_int(source.get("ctx_per_slot"))
+    if recorded is not None:
+        return recorded
+    total = _optional_int(source.get("ctx_total"))
+    if total is not None and slots > 0 and total % slots == 0:
+        return total // slots
+    return None
+
+
+def _threads(source: dict) -> int | None:
+    for key in ("threads", "threads_per_instance"):
+        value = _optional_int(source.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def _topology_config(source: dict) -> tuple[str | None, int | None, int | None] | None:
+    if not any(key in source for key in
+               ("topology", "instances", "slots_per_instance", "total_concurrency")):
+        return None
+    return (_optional_str(source.get("topology")),
+            _optional_int(source.get("instances")),
+            _optional_int(source.get("slots_per_instance")))
+
+
+def _cell_config(cell: dict) -> GateConfig:
+    topology = _topology_config(cell)
+    if topology is not None:
+        instances, per = topology[1], topology[2]
+        slots = instances * per if instances is not None and per is not None else 0
+    else:
+        slots = _optional_int(cell.get("slots")) or 0
+    return GateConfig(
+        slots=slots,
+        ctx_per_slot=_ctx_per_slot(cell, slots),
+        threads=_threads(cell),
+        kv_quant=_optional_str(cell.get("kv_quant")),
+        flash_attn=_optional_str(cell.get("flash_attn")),
+        weight_sha256=_optional_str(cell.get("weight_sha256")),
+        topology=topology,
+    )
+
+
+def _verdict_config(path: Path, data: dict) -> GateConfig:
+    slots = _verdict_slots(path, data)
+    return GateConfig(
+        slots=slots,
+        ctx_per_slot=_ctx_per_slot(data, slots),
+        threads=_threads(data),
+        kv_quant=_optional_str(data.get("kv_quant")),
+        flash_attn=_optional_str(data.get("flash_attn")),
+        weight_sha256=_optional_str(data.get("weight_sha256")),
+        topology=_topology_config(data),
+    )
+
+
+def _config_sort_key(cfg: GateConfig) -> tuple:
+    return (cfg.slots, cfg.ctx_per_slot or 0, cfg.threads or 0,
+            cfg.kv_quant or "", cfg.flash_attn or "", cfg.weight_sha256 or "",
+            str(cfg.topology))
+
+
+def _describe_config(cfg: GateConfig) -> str:
+    if cfg.topology is not None:
+        spec, instances, per = cfg.topology
+        shape = spec or (f"{instances}x{per}"
+                         if instances is not None and per is not None else "topology")
+        parts = [f"topology {shape}"]
+    else:
+        parts = [f"np{cfg.slots}"]
+    if cfg.ctx_per_slot is not None:
+        parts.append(f"ctx_per_slot {cfg.ctx_per_slot}")
+    if cfg.threads is not None:
+        parts.append(f"threads {cfg.threads}")
+    if cfg.kv_quant is not None:
+        parts.append(f"kv_quant {cfg.kv_quant}")
+    if cfg.flash_attn is not None:
+        parts.append(f"flash_attn {cfg.flash_attn}")
+    if cfg.weight_sha256 is not None:
+        parts.append(f"weight_sha256 {cfg.weight_sha256[:12]}")
+    return ", ".join(parts)
+
+
+def load_verdicts(results: Path) -> dict[str, dict[GateConfig, dict]]:
+    """Newest gate result per model *and recorded configuration*.
 
     Only the -np tagged files are read. The untagged verify-<model>.json files
     predate config-scoped verdicts and would otherwise be indistinguishable
     from current ones. A verdict belongs to the configuration that produced it:
     the 21 GB MoE passed under one server config and scored 0/3 under another,
-    so one verdict per model would hide exactly the case the gate exists for.
+    so keying by model or slot count alone hides exactly the case the gate
+    exists for.
     """
-    out: dict[str, dict[int, dict]] = {}
-    for path in results.glob("verify-*-np*.json"):
+    out: dict[str, dict[GateConfig, dict]] = {}
+    for path in sorted(results.glob("verify-*-np*.json")):
         data = json.loads(path.read_text())
         model = data["model"]
-        slots = _verdict_slots(path, data)
-        by_slots = out.setdefault(model, {})
-        current = by_slots.get(slots)
+        config = _verdict_config(path, data)
+        by_config = out.setdefault(model, {})
+        current = by_config.get(config)
         if current is None or data.get("at", 0) > current.get("at", 0):
-            by_slots[slots] = data
+            by_config[config] = data
     return out
 
 
-def verdict_for(verdicts: dict[str, dict[int, dict]], model: str,
-                slots: int) -> tuple[str, str | None]:
-    """The gate verdict for this model at this slot count, and what exists instead.
+def verdict_for(verdicts: dict[str, dict[GateConfig, dict]], model: str,
+                cell: dict | None) -> tuple[str, str | None]:
+    """The gate verdict for this cell's recorded configuration, else unknown.
 
-    A cell measured at np4 is not covered by a verdict recorded at np1, and
-    saying so is the point: the row is `unknown` and the note names the
-    configurations that do have a result.
+    A verdict covers a cell only when every configuration field both record is
+    equal: model, slots, context, threads, KV cache quantisation, flash-attn
+    and the weight file. A topology row is never covered by a single-server
+    verdict. Saying so is the point: the row is `unknown` and the note names
+    the configurations that do have a result.
     """
-    by_slots = verdicts.get(model)
-    if not by_slots:
+    by_config = verdicts.get(model)
+    if not by_config:
         return "unknown", None
-    if slots in by_slots:
-        return by_slots[slots].get("verdict", "unknown"), None
-    if slots == 0:
+    cell_config = _cell_config(cell) if cell is not None else None
+    if cell_config is None or (cell_config.topology is None and cell_config.slots == 0):
         # No throughput cells at all, so there is no configuration to match;
         # the newest verdict is the best the ranking can say about the model.
-        newest = max(by_slots.values(), key=lambda v: v.get("at", 0))
+        newest = max(by_config.values(), key=lambda v: v.get("at", 0))
         return newest.get("verdict", "unknown"), None
-    existing = ", ".join(f"np{n}" for n in sorted(by_slots))
-    return "unknown", f"gate result exists for {existing}, not np{slots}"
+    matched = by_config.get(cell_config)
+    if matched is not None:
+        return matched.get("verdict", "unknown"), None
+    existing = "; ".join(_describe_config(cfg)
+                         for cfg in sorted(by_config, key=_config_sort_key))
+    return "unknown", (f"gate result exists for {existing}, "
+                      f"not {_describe_config(cell_config)}")
 
 
 def cell_shape(cell: dict) -> Shape:
@@ -329,7 +452,7 @@ def rank(results: Path, hw: fit_mod.Hardware | None = None,
             notes.append(f"peak {float(skipped.get('output_tok_s', 0.0)):.1f} out tok/s "
                          f"was skipped: {_why_not(skipped)}")
 
-        verdict, mismatch = verdict_for(verdicts, model, shape.slots)
+        verdict, mismatch = verdict_for(verdicts, model, best)
         if mismatch:
             notes.append(mismatch)
 
@@ -408,7 +531,7 @@ def recommend(rows: list[Row]) -> list[str]:
             lines.append(f"reject: {row.model} fails the tool-calling gate")
         elif row.verdict == "unknown":
             # Both cases are unknown: no gate result at all, and a result for a
-            # different slot count. The row's notes name which.
+            # different configuration. The row's notes name which.
             lines.append(f"unverified: {row.model} has no gate result for its "
                          f"measured configuration")
         elif row.verdict == "inconclusive":

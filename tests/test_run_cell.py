@@ -230,7 +230,7 @@ def test_weight_sha256_comes_from_the_manifest_not_from_hashing(monkeypatch):
 def test_a_topology_row_carries_the_provenance_of_its_instances(monkeypatch):
     # A sentinel separates the value carried from the cells from a fresh probe.
     monkeypatch.setattr(provenance, "hardware_fingerprint", lambda: "test-box")
-    servers = [FakeLlama(slots=2) for _ in range(2)]
+    servers = [FakeLlama(slots=2, ctx_per_slot=8192) for _ in range(2)]
     with ExitStack() as stack:
         for server in servers:
             stack.enter_context(server)
@@ -240,6 +240,7 @@ def test_a_topology_row_carries_the_provenance_of_its_instances(monkeypatch):
         assert key in row
         assert all(cell[key] == row[key] for cell in row["cells"])
     assert (row["kv_quant"], row["seed"], row["usage_missing"]) == ("f16", 0, 0)
+    assert row["ctx_per_slot"] == 8192
     assert row["hardware"] == "test-box"
 
 
@@ -273,6 +274,7 @@ def test_request_payload_carries_the_agent_contract():
 def test_cell_records_the_config_it_measured():
     out = measure(FakeLlama(slots=2, threads=8, ctx_per_slot=2048, rss_gb=6.0))
     assert (out["slots"], out["threads"], out["ctx_total"]) == (2, 8, 4096)
+    assert out["ctx_per_slot"] == 2048
     assert out["server_rss_gb"] == 6.0
     assert "throttled" in out["telemetry"]
 
@@ -317,6 +319,7 @@ def _verify_args(**kw) -> argparse.Namespace:
 def _wire_verify(monkeypatch, tmp_path, fake: FakeLlama) -> None:
     monkeypatch.setattr(fetch_mod, "resolve", lambda *a, **kw: Path("/tmp/m.gguf"))
     monkeypatch.setattr(server_mod, "server_for", lambda *a, **kw: fake)
+    monkeypatch.setattr(provenance, "weight_sha256", lambda _model: "a" * 64)
     monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
 
 
@@ -330,6 +333,7 @@ def test_cmd_verify_passes_and_records_its_config(monkeypatch, tmp_path):
     # one server config and scored 0/3 under another.
     assert (written["slots"], written["threads"], written["kv_quant"]) == (1, 12, "f16")
     assert written["flash_attn"] is None
+    assert written["weight_sha256"] == "a" * 64
     assert {c["name"] for c in written["checks"]} == {
         "template", "single", "multi_turn", "irrelevance"}
 
@@ -428,6 +432,7 @@ def test_cmd_scale_writes_one_row_per_topology(monkeypatch, tmp_path, capsys):
     assert [r["instances"] for r in rows] == [1, 2]
     # Threads split with the instances: 12 cores over 1 and 2 instances.
     assert [r["threads_per_instance"] for r in rows] == [12, 6]
+    assert [r["ctx_per_slot"] for r in rows] == [4096, 4096]
     assert "out tok/s" in capsys.readouterr().out
 
 
