@@ -91,3 +91,11 @@ def test_an_empty_override_switches_loading_off(tmp_path: Path, monkeypatch: pyt
     assert envfile.env_file_path() is None
     assert envfile.load() == {}
     assert "OPENAI_API_KEY" not in os.environ
+
+
+def test_the_default_env_file_sits_at_the_anchor_root(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ISTARI_ENV_FILE", raising=False)
+    monkeypatch.setattr(envfile, "REPO_ROOT", tmp_path)
+
+    assert envfile.env_file_path() == tmp_path / ".env.toml"

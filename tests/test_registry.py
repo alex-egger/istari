@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +19,17 @@ def test_weights_dir_honours_env(monkeypatch, tmp_path):
 def test_weights_dir_defaults_to_repo_weights(monkeypatch):
     monkeypatch.delenv("ISTARI_WEIGHTS_DIR", raising=False)
     assert models_mod.weights_dir() == models_mod.REPO_ROOT / "weights"
+
+
+def test_installed_layout_defaults_to_the_working_directory(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    installed = tmp_path / "site-packages" / "istari" / "bench" / "models.py"
+    assert models_mod._anchor_root(installed) == tmp_path
+
+
+def test_a_source_checkout_still_anchors_at_the_repo_root():
+    assert models_mod._anchor_root(Path(models_mod.__file__)) == models_mod.REPO_ROOT
+    assert models_mod.REPO_ROOT == Path(__file__).resolve().parents[1]
 
 
 def test_every_model_is_well_formed():

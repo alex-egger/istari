@@ -12,7 +12,23 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+
+def _anchor_root(module_file: Path) -> Path:
+    """The checkout this package belongs to, or the working directory.
+
+    A wheel's files live under site-packages, where walking up from this file
+    lands in the interpreter's install tree rather than in a user project. With
+    no checkout to anchor to, the working directory is the only meaningful base
+    for default paths.
+    """
+    resolved = module_file.resolve()
+    candidate = resolved.parents[3]
+    if resolved.parents[2].name == "src" and (candidate / "pyproject.toml").is_file():
+        return candidate
+    return Path.cwd()
+
+
+REPO_ROOT = _anchor_root(Path(__file__))
 DEFAULT_WEIGHTS_DIR = REPO_ROOT / "weights"
 DEFAULT_RESULTS_DIR = REPO_ROOT / "bench-results"
 
