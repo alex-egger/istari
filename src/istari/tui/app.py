@@ -14,8 +14,10 @@ server and no terminal.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 
 from textual import events
 from textual.app import App, ComposeResult
@@ -35,6 +37,7 @@ from textual.widgets import (
 )
 
 from istari.agent.schema import StepRecord
+from istari.agent.stream import CallFinished, CallStarted, StreamEvent, Token
 from istari.agent.trace import format_step
 from istari.harness import HarnessLike
 from istari.swarm.scheduler import Task, TaskResult
@@ -43,12 +46,65 @@ HarnessOpener = Callable[[], AbstractAsyncContextManager[HarnessLike]]
 
 TASK_GROUP = "tasks"
 
+LIVE_INTERVAL_S = 0.1
+"""How often a live line is repainted: as fast as a reader follows, not as fast as a model writes."""
+
+LIVE_CHARS = 160
+"""How much of a model call's output a live line holds: its end, which is what is arriving."""
+
+
+@dataclass(slots=True)
+class ModelLine:
+    """What one agent's model call has shown so far, as one line of text.
+
+    A piece of output is appended here and the pane asks for the line a few
+    times a second. A model that writes faster than a reader follows then costs
+    nothing extra, and a widget that is not touched is a widget that costs
+    nothing.
+    """
+
+    started: float | None = None
+    tool: str = ""
+    text: str = ""
+
+    def __call__(self, event: StreamEvent) -> None:
+        match event:
+            case CallStarted():
+                self.started, self.tool, self.text = time.monotonic(), "", ""
+            case Token():
+                self.started = None
+                if event.tool is not None:
+                    self.tool, self.text = event.tool, ""
+                self.text += event.text
+            case CallFinished():
+                self.started = None
+
+    def __str__(self) -> str:
+        if self.started is not None:
+            return f"calling the model  {time.monotonic() - self.started:.1f}s"
+        return " ".join(f"{self.tool} {self.text}".split())[-LIVE_CHARS:]
+
+
+def _repaint(widget: Static, render: Callable[[], str]) -> Callable[[], None]:
+    """A timer callback that repaints a widget from its lines, and only when they have changed."""
+    shown = ""
+
+    def tick() -> None:
+        nonlocal shown
+        text = render()
+        if text != shown:
+            shown = text
+            widget.update(text)
+
+    return tick
+
 
 class AgentPane(Vertical):
     """One question at a time: the transcript, the answer, and a prompt."""
 
     def compose(self) -> ComposeResult:
         yield Static("ask a question about this repository", id="agent-status")
+        yield Static("", id="agent-live")
         yield RichLog(id="agent-log", wrap=True, markup=False, highlight=False)
         yield Static("", id="agent-answer")
         yield Input(placeholder="Ask about this repository, then press enter",
@@ -86,12 +142,20 @@ class AgentPane(Vertical):
         def emit(step: StepRecord) -> None:
             log.write(format_step(step))
 
+        # The live line is what a prefill looks like when it is not a hang: a
+        # clock until the first piece arrives, then the pieces themselves.
+        live = self.query_one("#agent-live", Static)
+        line = ModelLine()
+        timer = self.set_interval(LIVE_INTERVAL_S, _repaint(live, lambda: str(line)))
         try:
-            result = await harness.ask(task, on_step=emit)
+            result = await harness.ask(task, on_step=emit, on_token=line)
         except Exception as exc:  # a server that died is a message, not a crash
             status.update(f"failed: {exc}")
             log.write(f"failed: {exc}")
             return
+        finally:
+            timer.stop()
+            live.update("")
 
         log.write(f"stopped: {result.run.stopped}")
         for finding in result.verdict.findings:
@@ -112,6 +176,7 @@ class SwarmPane(Vertical):
         yield TextArea(id="swarm-tasks")
         yield Button("Run", id="swarm-run", variant="primary")
         yield DataTable(id="swarm-table")
+        yield Static("", id="swarm-live")
         yield RichLog(id="swarm-log", wrap=True, markup=False, highlight=False)
 
     def on_mount(self) -> None:
@@ -172,9 +237,25 @@ class SwarmPane(Vertical):
             self._rows[result.task.id] = (result.task.state, "", result.task.prompt)
             self._refresh()
 
+        # One line per task, each repainted with what that task's model is
+        # doing: a swarm's agents interleave, and one report cut by another is
+        # unreadable.
+        live = self.query_one("#swarm-live", Static)
+        lines: dict[str, ModelLine] = {}
+
+        def on_token(task_id: str, event: StreamEvent) -> None:
+            line = lines.get(task_id)
+            if line is None:
+                line = lines[task_id] = ModelLine()
+            line(event)
+
+        def render() -> str:
+            return "\n".join(f"[{task_id}] {line}" for task_id, line in lines.items())
+
+        timer = self.set_interval(LIVE_INTERVAL_S, _repaint(live, render))
         try:
-            outcome = await harness.swarm(tasks, on_step=on_step, on_start=on_start,
-                                          on_finish=on_finish)
+            outcome = await harness.swarm(tasks, on_step=on_step, on_token=on_token,
+                                          on_start=on_start, on_finish=on_finish)
         except Exception as exc:  # a server that died is a message, not a crash
             for task_id, (state, verdict, question) in list(self._rows.items()):
                 if state == "running":
@@ -183,6 +264,9 @@ class SwarmPane(Vertical):
             status.update(f"failed: {exc}")
             log.write(f"failed: {exc}")
             return
+        finally:
+            timer.stop()
+            live.update("")
 
         for result in outcome.results:
             verdict = outcome.verdicts.get(result.task.id)
@@ -203,6 +287,8 @@ class IstariApp(App[None]):
     ]
     CSS = """
     #agent-status, #swarm-status { height: auto; padding: 0 1; color: $text-muted; }
+    #agent-live { height: 1; padding: 0 1; color: $text-muted; }
+    #swarm-live { height: auto; max-height: 5; padding: 0 1; color: $text-muted; }
     #agent-log, #swarm-log { height: 1fr; border: round $panel; }
     #agent-answer { height: auto; max-height: 10; padding: 0 1; }
     #agent-input { dock: bottom; }

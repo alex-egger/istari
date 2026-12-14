@@ -40,6 +40,8 @@ from langchain_core.messages import BaseMessage
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from istari.tokens import DEFAULT_MAX_TOKENS
+
 from .schema import StopReason
 from .validate import Verdict
 
@@ -88,6 +90,8 @@ class RunStart(BaseModel):
     serving: dict[str, Any] = Field(default_factory=dict,
                                     description="How the endpoint was served: slots, threads, context.")
     at: float
+    max_tokens: int = Field(default=DEFAULT_MAX_TOKENS,
+                            description="What one model call was allowed to produce.")
 
 
 class ToolCall(BaseModel):
@@ -324,7 +328,8 @@ class TrajectoryWriter:
         return cls(Path(directory) / f"{run_id}.jsonl", run_id=run_id, task=task,
                    provider=provider, model=model, root=root, serving=serving)
 
-    async def start(self, *, charter: str, tools: Sequence[BaseTool], max_tool_calls: int) -> None:
+    async def start(self, *, charter: str, tools: Sequence[BaseTool], max_tool_calls: int,
+                    max_tokens: int = DEFAULT_MAX_TOKENS) -> None:
         """The header, before the first model call: what the model was given."""
         specs = [ToolSpec(name=tool.name, description=tool.description or "",
                           parameters=_tool_schema(tool)) for tool in tools]
@@ -334,7 +339,7 @@ class TrajectoryWriter:
             id=self.run_id, task=self._task, provider=self._provider, model=self._model,
             root=self._root, charter=charter, charter_sha256=_digest(charter), tools=specs,
             tools_sha256=digest, max_tool_calls=max_tool_calls, serving=self._serving,
-            at=time.time()))
+            at=time.time(), max_tokens=max_tokens))
 
     async def message(self, index: int, message: BaseMessage) -> None:
         """One message as the loop saw it, with anything from a secrets file withheld."""

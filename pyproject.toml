@@ -7,6 +7,8 @@ authors = [
     { name = "alex", email = "alexegger117@pm.me" }
 ]
 requires-python = ">=3.13"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "httpx[http2]>=0.29.0",
     "huggingface-hub>=2.6.0",
@@ -21,6 +23,12 @@ dependencies = [
 
 [project.scripts]
 istari = "istari:main"
+
+[project.optional-dependencies]
+browser = [
+    "camoufox>=0.5.10b3",
+    "playwright>=1.62.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.13.13,<0.14.0"]

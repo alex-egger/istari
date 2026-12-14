@@ -8,12 +8,13 @@ production.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import json
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from pydantic import ConfigDict, Field
 
 
@@ -66,3 +67,43 @@ class ScriptedChatModel(BaseChatModel):
     async def _agenerate(self, messages: list[BaseMessage], stop: Any = None,
                          run_manager: Any = None, **kwargs: Any) -> ChatResult:
         return self._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+def chunks(message: AIMessage, size: int) -> Iterator[AIMessageChunk]:
+    """One scripted message as the chunks a provider streams it in.
+
+    A tool call's name and id arrive with its first chunk and its arguments in
+    pieces that do not respect JSON boundaries, which is what the wire does.
+    """
+    text = message.content if isinstance(message.content, str) else ""
+    for start in range(0, len(text), size):
+        yield AIMessageChunk(content=text[start:start + size])
+    for index, call in enumerate(message.tool_calls):
+        args = json.dumps(call.get("args") or {})
+        yield AIMessageChunk(content="", tool_call_chunks=[{
+            "name": call["name"], "args": "", "id": call.get("id"), "index": index,
+            "type": "tool_call_chunk"}])
+        for start in range(0, len(args), size):
+            yield AIMessageChunk(content="", tool_call_chunks=[{
+                "name": None, "args": args[start:start + size], "id": None, "index": index,
+                "type": "tool_call_chunk"}])
+    if message.usage_metadata is not None:
+        yield AIMessageChunk(content="", usage_metadata=message.usage_metadata)
+
+
+class ChunkedChatModel(ScriptedChatModel):
+    """The same script, delivered the way a provider streams it: in pieces.
+
+    A run with a token sink is a streamed run, and a scripted model that
+    answered in one piece would prove nothing about one. piece is how many
+    characters a chunk carries.
+    """
+
+    piece: int = 8
+    streamed: int = 0
+
+    async def _astream(self, messages: list[BaseMessage], stop: Any = None,
+                       run_manager: Any = None, **kwargs: Any) -> Any:
+        self.streamed += 1
+        for chunk in chunks(self._next(messages, **kwargs), self.piece):
+            yield ChatGenerationChunk(message=chunk)

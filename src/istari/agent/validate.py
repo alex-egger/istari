@@ -1,8 +1,10 @@
 """Deterministic validation of an agent artifact.
 
-The model proposes; this decides. Every check is a fact about the filesystem or
-a fact about the JSON, which is what makes the verdict reproducible. A model
-that hallucinates a path fails here instead of being quietly believed.
+The model proposes; this decides. Every check is a fact about the filesystem, a
+fact about the JSON, or a fact about the run's own steps, which is what makes
+the verdict reproducible. A model that hallucinates a path fails here instead of
+being quietly believed, and so does one that cites a path it never opened: the
+file exists, which is exactly what the filesystem checks cannot see.
 
 Parsing is not validating: pydantic guarantees the shape, and none of that says
 the cited file exists.
@@ -18,7 +20,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from istari.tools.repo import resolve_in_root
 
-from .schema import Artifact
+from .grounding import ReadEvidence
+from .schema import Artifact, StepRecord, ToolResultStep
 
 
 class Finding(BaseModel):
@@ -43,6 +46,16 @@ class Verdict(BaseModel):
     def of(cls, findings: Sequence[Finding]) -> Verdict:
         """A verdict over these findings: passed only when every one passed."""
         return cls(passed=all(f.passed for f in findings), findings=list(findings))
+
+    def with_finding(self, finding: Finding) -> Verdict:
+        """This verdict with one more finding, judged again.
+
+        A check that needs what the validator does not have - the steps a run
+        took, the tree as it was before the tests ran - is added by the caller
+        that has it. The verdict is recomputed rather than patched, so `passed`
+        can never disagree with the findings.
+        """
+        return Verdict.of([*self.findings, finding])
 
     @property
     def failed_names(self) -> tuple[str, ...]:
@@ -105,8 +118,33 @@ def validate_fields(data: Mapping[str, Any], root: Path, *,
     return findings
 
 
-def validate_artifact(artifact: Artifact | Mapping[str, Any] | None, root: Path) -> Verdict:
-    """Check an artifact against the filesystem.
+def cited_were_read(cited: Sequence[str], steps: Sequence[StepRecord], root: Path) -> Finding:
+    """Whether every path a report cites is one the run opened, listed or matched.
+
+    The charter's rule, checked: the artifact says which paths the agent read,
+    and the steps say which paths its tools actually returned. Until this was a
+    finding, only the evaluation could tell the two apart, and only after the
+    run - a front end would print PASS for an answer that cited a file the agent
+    never opened.
+    """
+    evidence = ReadEvidence(str(root))
+    for step in steps:
+        if isinstance(step, ToolResultStep):
+            evidence.add(step.name, step.paths)
+    unread = evidence.unread(cited)
+    if unread:
+        return Finding(name="cited_were_read", passed=False,
+                       detail=f"cited but never opened, listed or matched: {unread}")
+    return Finding(name="cited_were_read", passed=True,
+                   detail=f"{len(cited)} cited path(s) were read" if cited else "no path was cited")
+
+
+def validate_artifact(artifact: Artifact | Mapping[str, Any] | None, root: Path, *,
+                      steps: Sequence[StepRecord]) -> Verdict:
+    """Check an artifact against the filesystem and against the run that produced it.
+
+    steps are required: a verdict that could not check what the run actually
+    opened must not claim that what it cited was read.
 
     Synchronous on purpose: this is a handful of stat calls, and a validator
     that can be interleaved with the thing it judges is harder to trust.
@@ -115,4 +153,9 @@ def validate_artifact(artifact: Artifact | Mapping[str, Any] | None, root: Path)
         return Verdict(passed=False, findings=[NO_ARTIFACT])
 
     data: Mapping[str, Any] = artifact.model_dump() if isinstance(artifact, Artifact) else artifact
-    return Verdict.of(validate_fields(data, root))
+    findings = validate_fields(data, root)
+    cited = data.get("files_touched")
+    if isinstance(cited, list):
+        findings.append(cited_were_read([path for path in cited if isinstance(path, str)],
+                                        steps, root))
+    return Verdict.of(findings)

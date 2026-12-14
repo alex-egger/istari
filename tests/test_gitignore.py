@@ -30,6 +30,7 @@ MUST_BE_IGNORED = (
     "bench-results/build-journal-builder-20261210-132439.jsonl",
     "bench-results/swarm-local-occ-4b.jsonl",
     "bench-results/swarm-journal-20261210-135759.jsonl",
+    "bench-results/eval-local-occ-4b.jsonl",
     "bench-results/occ-4b-np4.server.log",
     "bench-results/trajectories/agent-20261211-120000-a1b2c3.jsonl",
 )

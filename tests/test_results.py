@@ -13,6 +13,7 @@ from istari.results import (
     append_record,
     read_records,
     results_path,
+    safe_name,
     write_json,
 )
 
@@ -29,6 +30,23 @@ def test_results_path_creates_the_directory(monkeypatch: pytest.MonkeyPatch, tmp
 
     assert path == tmp_path / "nested" / "out" / "x.jsonl"
     assert path.parent.is_dir()
+
+
+def test_a_gateway_model_id_stays_one_file(monkeypatch: pytest.MonkeyPatch,
+                                              tmp_path: Path) -> None:
+    """openai/gpt-4o-mini is a model, not a directory: its record has to be writable."""
+    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
+
+    path = results_path("agent-openai-openai/gpt-4o-mini.jsonl")
+    append_record(path, _Record(task="first", at=1.0))
+
+    assert path == tmp_path / "agent-openai-openai-gpt-4o-mini.jsonl"
+    assert [record.task for record in read_records(path, _Record)] == ["first"]
+
+
+def test_a_local_model_name_is_unchanged() -> None:
+    for name in ("occ-4b", "qwen3.5-4b", "lfm2.5-8b-a1b"):
+        assert safe_name(name) == name
 
 
 def test_append_record_writes_one_line_per_record(monkeypatch: pytest.MonkeyPatch,

@@ -17,20 +17,34 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from pydantic import BaseModel, ValidationError
 
 from istari.bench.models import results_dir
+
+_UNSAFE_IN_A_NAME: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def safe_name(name: str) -> str:
+    """A results file name as one path component.
+
+    A gateway names its models with a slash - openai/gpt-4o-mini - and a name
+    with a slash in it is a directory the results directory does not have, so
+    the record a run leaves behind could not be written at all. Local names
+    (occ-4b, qwen3.5-4b) pass through unchanged.
+    """
+    return _UNSAFE_IN_A_NAME.sub("-", name)
 
 
 def results_path(name: str) -> Path:
     """A file inside the results directory, creating the directory if needed."""
     directory = results_dir()
     directory.mkdir(parents=True, exist_ok=True)
-    return directory / name
+    return directory / safe_name(name)
 
 
 def append_record(path: Path, record: BaseModel) -> None:
@@ -80,18 +94,25 @@ def read_records[ModelT: BaseModel](path: Path, model: type[ModelT], *,
     return out
 
 
+def trajectory_root() -> Path:
+    """Where trajectories live, whether or not the directory exists yet.
+
+    bench-results/trajectories unless ISTARI_TRAJECTORY_DIR says otherwise, so
+    a training set can be written somewhere it will not be mistaken for
+    benchmark evidence.
+    """
+    override = os.environ.get("ISTARI_TRAJECTORY_DIR")
+    return Path(override).expanduser() if override else results_dir() / "trajectories"
+
+
 def trajectories_dir(enabled: bool) -> Path | None:
     """Where trajectories go, or None when capture is off.
 
     Off unless a front end asks, because a trajectory keeps untruncated tool
-    results and is therefore a copy of whatever the agent read. The directory
-    is bench-results/trajectories unless ISTARI_TRAJECTORY_DIR says otherwise,
-    so a training set can be written somewhere it will not be mistaken for
-    benchmark evidence.
+    results and is therefore a copy of whatever the agent read.
     """
     if not enabled:
         return None
-    override = os.environ.get("ISTARI_TRAJECTORY_DIR")
-    directory = Path(override).expanduser() if override else results_dir() / "trajectories"
+    directory = trajectory_root()
     directory.mkdir(parents=True, exist_ok=True)
     return directory

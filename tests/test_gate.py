@@ -63,16 +63,58 @@ def test_repeat_reports_rate_not_a_coin_flip():
     assert "2/3 ok" in out.detail
 
 
-def test_repeat_marks_error_only_on_majority():
+def test_any_transport_error_makes_the_check_an_infrastructure_outcome():
+    # Regression: one timeout among two answers was majority-rule "not an
+    # error", so its 2/3 rate fell below the threshold and the gate reported a
+    # capability fail - the contradiction that once deleted a model.
     one_error = [check("x"), check("x", passed=False, error=True), check("x")]
     out = toolcall._repeat("single", lambda *a: one_error.pop(0), "http://x", "m", 3)
-    assert out.error is False
-
-    most_error = [check("x", passed=False, error=True),
-                  check("x", passed=False, error=True),
-                  check("x")]
-    out = toolcall._repeat("single", lambda *a: most_error.pop(0), "http://x", "m", 3)
     assert out.error is True
+    assert toolcall.verdict([out]) == "inconclusive"
+
+
+def test_repeat_passes_at_the_rate_the_verdict_passes_at():
+    # Four of five answers is not unanimity, and it is above the 0.8 the
+    # verdict applies; the check must not disagree with the verdict about it.
+    results = [check("x")] * 4 + [check("x", passed=False)]
+    out = toolcall._repeat("single", lambda *a: results.pop(0), "http://x", "m", 5, 0.8)
+    assert (out.successes, out.attempts) == (4, 5)
+    assert out.passed is True
+    assert "4/5 ok" in out.detail
+    assert toolcall.verdict([out], threshold=0.8) == "pass"
+
+
+def test_repeat_fails_below_the_threshold_it_is_given():
+    results = [check("x")] * 4 + [check("x", passed=False)]
+    out = toolcall._repeat("single", lambda *a: results.pop(0), "http://x", "m", 5, 0.9)
+    assert out.passed is False
+    assert toolcall.verdict([out], threshold=0.9) == "fail"
+
+
+def test_run_gate_judges_each_check_by_the_threshold_it_is_given(monkeypatch):
+    """--threshold has to move the checks and the verdict together."""
+    def stub(name):
+        answers = [True, True, True, True, False]
+        queue: list[bool] = []
+
+        def _check(base_url, model):
+            if not queue:
+                queue.extend(answers)  # one run_gate call's worth, refilled per call
+            return check(name, passed=queue.pop(0))
+
+        return _check
+
+    for name in ("single", "multi_turn", "irrelevance"):
+        monkeypatch.setattr(toolcall, f"check_{name}", stub(name))
+
+    props = {"chat_template_caps": {"supports_tool_calls": True}}
+    lenient = toolcall.run_gate("http://x", "m", props, repeats=5, threshold=0.8)
+    assert all(c.passed for c in lenient if c.name != "template")
+    assert toolcall.verdict(lenient, threshold=0.8) == "pass"
+
+    strict = toolcall.run_gate("http://x", "m", props, repeats=5, threshold=0.9)
+    assert not strict[1].passed
+    assert toolcall.verdict(strict, threshold=0.9) == "fail"
 
 
 # ---------- static template check ----------

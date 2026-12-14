@@ -10,14 +10,23 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import sys
 import time
 from pathlib import Path
+from typing import Final
 
-from istari.agent.provider import resolve_config
 from istari.agent.record import RunRecord
 from istari.agent.schema import StepRecord
-from istari.agent.trace import print_step, summarise_step
-from istari.cli import add_capture_args, add_model_args, add_serving_args
+from istari.agent.stream import StreamEvent
+from istari.agent.trace import StreamPrinter, print_step, summarise_step
+from istari.cli import (
+    add_capture_args,
+    add_model_args,
+    add_serving_args,
+    add_stream_args,
+    exit_code,
+    model_config,
+)
 from istari.envfile import load as load_env_file
 from istari.harness import Harness, open_harness
 from istari.results import append_record, results_path, trajectories_dir
@@ -34,14 +43,28 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     add_serving_args(parser,
                      slots_help="agents in flight at once; the server is started with the same count")
     add_capture_args(parser)
+    add_stream_args(parser)
     return parser.parse_args(argv)
 
 
+STREAM_WIDTH: Final[int] = 100
+"""How much of one task's output goes on a line when a swarm is watched."""
+
+
 async def _run(args: argparse.Namespace, journal: Journal, harness: Harness) -> int:
+    printers: dict[str, StreamPrinter] = {}
+
     async def sink(task_id: str, step: StepRecord) -> None:
         print_step(step, label=f"[{task_id}] ")
         await journal.append(JournalEntry(kind="step", agent=task_id,
                                           detail=summarise_step(step), at=time.time()))
+
+    def tokens(task_id: str, event: StreamEvent) -> None:
+        """One printer per task: a swarm's agents interleave, and one report cut by another is unreadable."""
+        printer = printers.get(task_id)
+        if printer is None:
+            printer = printers[task_id] = StreamPrinter(label=f"[{task_id}] ", width=STREAM_WIDTH)
+        printer(event)
 
     def on_start(task: Task) -> None:
         print(f"[{task.id}] start: {task.prompt[:80]}", flush=True)
@@ -49,7 +72,9 @@ async def _run(args: argparse.Namespace, journal: Journal, harness: Harness) -> 
     def on_finish(result: TaskResult) -> None:
         print(f"[{result.task.id}] {result.task.state}: {result.detail}", flush=True)
 
-    outcome = await harness.swarm(args.task, on_step=sink, on_start=on_start, on_finish=on_finish)
+    outcome = await harness.swarm(args.task, on_step=sink,
+                                  on_token=tokens if args.stream else None,
+                                  on_start=on_start, on_finish=on_finish)
 
     print()
     for result in outcome.results:
@@ -71,26 +96,35 @@ async def _run(args: argparse.Namespace, journal: Journal, harness: Harness) -> 
                                      stopped=run.stopped, error=run.error,
                                      verdict=outcome.verdicts[result.task.id], at=time.time()))
 
-    return 0 if all(r.task.state == "answered" for r in outcome.results) else 1
+    # The worst code any task earned: 2 when a run broke, 1 when a verdict failed.
+    return max((exit_code(outcome.runs[result.task.id], outcome.verdicts[result.task.id])
+                for result in outcome.results), default=0)
 
 
 async def _amain(argv: list[str] | None = None) -> int:
     args = _parse(argv)
     root = Path(args.root).resolve()
-    config = resolve_config(args.provider, args.model, args.base_url)
+    config = model_config(args)
+    if config is None:
+        return 2
     stamp = time.strftime("%Y%m%d-%H%M%S")
     journal = Journal(results_path(f"swarm-journal-{stamp}.jsonl"))
 
     async with open_harness(config, base_url=args.base_url, root=root, steps=args.steps,
                             slots=args.slots, threads=args.threads,
                             ctx_per_slot=args.ctx_per_slot, timeout_s=args.timeout,
-                            max_retries=args.retries, journal=journal,
+                            max_retries=args.retries, max_tokens=args.max_tokens,
+                            temperature=args.temperature, journal=journal,
                             trajectories=trajectories_dir(args.trajectory)) as harness:
         if config.provider == "local" and not args.base_url:
             # One server for every task: the measurement that sizes the whole swarm.
             print(f"provider=local model={config.model} slots={args.slots} "
                   f"tasks={len(args.task)} root={root}", flush=True)
-        return await _run(args, journal, harness)
+        try:
+            return await _run(args, journal, harness)
+        except ValueError as exc:
+            print(f"the scheduler refused a task: {exc}", file=sys.stderr)
+            return 2
 
 
 def main(argv: list[str] | None = None) -> int:

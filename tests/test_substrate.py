@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
+
+import httpx
+import psutil
+import pytest
+import stub_server
 
 from istari.bench import telemetry as tel
 from istari.bench.server import LlamaServer, ServerConfig, free_port
 
 
-def cfg(**kw) -> ServerConfig:
-    return ServerConfig(model=Path("/tmp/m.gguf"), port=9999, **kw)
+def cfg(**kw: Any) -> ServerConfig:
+    return replace(ServerConfig(model=Path("/tmp/m.gguf"), port=9999), **kw)
 
 
 def test_total_context_is_slots_times_per_slot():
@@ -58,6 +69,100 @@ def test_stop_without_start_is_safe():
 
 def test_rss_is_zero_when_not_running():
     assert LlamaServer(cfg()).rss_bytes() == 0
+
+
+# ---------- a real process, with a stub where llama-server would be ----------
+
+
+def test_a_server_starts_answers_and_stops(llama_stub, tmp_path: Path) -> None:
+    llama_stub()
+    server = LlamaServer(cfg(port=free_port()), log_path=tmp_path / "server.log")
+
+    server.start(timeout=60)
+
+    assert httpx.get(f"{server.cfg.base_url}/health").status_code == 200
+    assert server.rss_bytes() > 0, "a running server is a process with memory"
+    server.stop()
+
+    assert server.proc is not None and server.proc.poll() is not None
+    with pytest.raises(httpx.ConnectError):
+        httpx.get(f"{server.cfg.base_url}/health")
+    assert "-c 4096" in (tmp_path / "server.log").read_text(), "the log holds the command it ran"
+
+
+def test_stopping_twice_is_safe(llama_stub) -> None:
+    llama_stub()
+    server = LlamaServer(cfg(port=free_port()))
+    server.start(timeout=60)
+
+    server.stop()
+    server.stop()
+
+
+def test_a_server_that_exits_early_is_reported(llama_stub, tmp_path: Path) -> None:
+    llama_stub(stub_server.EXITS)
+    server = LlamaServer(cfg(port=free_port()), log_path=tmp_path / "server.log")
+
+    with pytest.raises(RuntimeError, match="exited early"):
+        server.start(timeout=60)
+
+    assert "cannot load the model" in (tmp_path / "server.log").read_text()
+
+
+def test_a_server_that_never_becomes_healthy_times_out_and_is_stopped(llama_stub) -> None:
+    llama_stub(stub_server.NEVER_HEALTHY)
+    server = LlamaServer(cfg(port=free_port()))
+
+    with pytest.raises(TimeoutError, match="not ready after"):
+        server.start(timeout=0.6)
+
+    assert server.proc is not None and server.proc.poll() is not None, (
+        "a server that never answered must not be left running")
+
+
+def test_a_stop_during_start_ends_the_wait(llama_stub) -> None:
+    llama_stub(stub_server.NEVER_HEALTHY)
+    server = LlamaServer(cfg(port=free_port()))
+    outcome: list[BaseException] = []
+
+    def start() -> None:
+        try:
+            server.start(timeout=60)
+        except BaseException as exc:  # noqa: BLE001 - the test wants what it raised
+            outcome.append(exc)
+
+    thread = threading.Thread(target=start)
+    thread.start()
+    deadline = time.monotonic() + 30
+    while server.proc is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    server.stop()
+    thread.join(timeout=30)
+
+    assert not thread.is_alive(), "stop must end the wait, not leave the thread in it"
+    assert len(outcome) == 1 and "stopped while it was starting" in str(outcome[0])
+
+
+def test_a_server_left_running_is_stopped_when_the_interpreter_exits(
+    llama_stub, tmp_path: Path) -> None:
+    llama_stub()
+    script = tmp_path / "leak.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        "from istari.bench.server import LlamaServer, ServerConfig, free_port\n"
+        "server = LlamaServer(ServerConfig(model=Path('m.gguf'), port=free_port()))\n"
+        "server.start(timeout=60)\n"
+        "print(server.proc.pid, flush=True)\n",
+        encoding="utf-8")
+
+    done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                          check=True, timeout=120)
+    pid = int(done.stdout.strip().splitlines()[-1])
+
+    deadline = time.monotonic() + 30
+    while psutil.pid_exists(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not psutil.pid_exists(pid), "the reaper stops what the caller left running"
 
 
 def snapshot(clocks, temps=None):

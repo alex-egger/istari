@@ -5,6 +5,11 @@ boundary. The artifact is parsed out of a model's tool call, so it has to be
 validated; the journal is written to JSONL, so it has to be serialisable. One
 declaration does both, and the JSON schema the model is shown is generated from
 the same class the validator reads.
+
+A step carries what a reader needs to judge the run without the transcript: the
+paths a result proves were opened, the paths whose content was withheld from
+it, and one line saying what came back. All three are appended after the fields
+that were there before, so a record written by an earlier version still reads.
 """
 
 from __future__ import annotations
@@ -33,6 +38,8 @@ class ToolCallRecord(BaseModel):
 
     name: str
     args: dict[str, Any] = Field(default_factory=dict)
+    redacted: list[str] = Field(default_factory=list,
+                                description="Paths whose content was withheld from args.")
 
 
 class ToolCallStep(BaseModel):
@@ -48,6 +55,13 @@ class ToolResultStep(BaseModel):
     kind: Literal["tool_result"] = "tool_result"
     name: str
     content: str
+    paths: list[str] = Field(default_factory=list,
+                             description="Paths this result proves the run opened, listed or matched.")
+    redacted: list[str] = Field(default_factory=list,
+                                description="Paths whose content was withheld from this result.")
+    outcome: str = Field(default="",
+                         description="What came back, in one line and without the payload: "
+                                     "a size, a count, or the error.")
 
 
 class AnswerStep(BaseModel):
@@ -58,7 +72,7 @@ class AnswerStep(BaseModel):
 
 
 class LimitStep(BaseModel):
-    """The harness ended the run: a budget, not the agent's own decision."""
+    """The harness, not the agent: a budget refused a call or warned that the slot is nearly full."""
 
     model_config = ConfigDict(extra="forbid")
 

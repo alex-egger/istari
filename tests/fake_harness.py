@@ -12,6 +12,7 @@ from pathlib import Path
 
 from istari.agent.provider import ProviderConfig
 from istari.agent.schema import AgentRun, Artifact, ToolCallRecord, ToolCallStep
+from istari.agent.stream import CallFinished, CallStarted, StreamEvent, Token, TokenSink
 from istari.agent.validate import Finding, Verdict
 from istari.harness import (
     FinishSink,
@@ -20,6 +21,7 @@ from istari.harness import (
     StepSink,
     SwarmResult,
     TaskStepSink,
+    TaskTokenSink,
 )
 from istari.swarm.scheduler import Outcome, Task, TaskResult
 
@@ -30,6 +32,11 @@ PASSING = Verdict.of([Finding(name="produced", passed=True,
 def scripted_step() -> ToolCallStep:
     """One tool call, as the loop reports it."""
     return ToolCallStep(tools=[ToolCallRecord(name="search", args={"pattern": "Artifact"})])
+
+
+def scripted_events() -> list[StreamEvent]:
+    """One model call as a sink is shown it: it starts, it writes, it finishes."""
+    return [CallStarted(), Token(text='{"summary": "the answer"}', tool="Artifact"), CallFinished()]
 
 
 def passing_run(task: str) -> AgentRun:
@@ -47,26 +54,40 @@ class FakeHarness:
         self.root = root
         self.asked: list[str] = []
         self.swarmed: list[str] = []
+        self.streamed: list[str] = []
 
-    async def ask(self, task: str, *, on_step: StepSink | None = None) -> RunResult:
+    async def ask(self, task: str, *, on_step: StepSink | None = None,
+                  on_token: TokenSink | None = None) -> RunResult:
         self.asked.append(task)
         if on_step is not None:
             on_step(scripted_step())
+        if on_token is not None:
+            self.streamed.append(task)
+            for event in scripted_events():
+                on_token(event)
         return RunResult(run=passing_run(task), verdict=PASSING)
 
-    async def swarm(self, tasks: Sequence[str], *, on_step: TaskStepSink | None = None,
+    async def swarm(self, tasks: Sequence[str], *, ids: Sequence[str] | None = None,
+                    on_step: TaskStepSink | None = None,
+                    on_token: TaskTokenSink | None = None,
                     on_start: StartSink | None = None,
                     on_finish: FinishSink | None = None) -> SwarmResult:
         self.swarmed = list(tasks)
+        names = (list(ids) if ids is not None
+                 else [f"task-{index}" for index in range(1, len(tasks) + 1)])
         results: list[TaskResult] = []
         runs: dict[str, AgentRun] = {}
         verdicts: dict[str, Verdict] = {}
-        for index, prompt in enumerate(tasks, start=1):
-            task = Task(id=f"task-{index}", prompt=prompt, root=str(self.root))
+        for name, prompt in zip(names, tasks, strict=True):
+            task = Task(id=name, prompt=prompt, root=str(self.root))
             if on_start is not None:
                 on_start(task)
             if on_step is not None:
                 on_step(task.id, scripted_step())
+            if on_token is not None:
+                self.streamed.append(task.id)
+                for event in scripted_events():
+                    on_token(task.id, event)
             outcome = Outcome(state="answered", detail="verdict PASS")
             result = TaskResult(task=task.model_copy(update={"state": outcome.state}),
                                 detail=outcome.detail)

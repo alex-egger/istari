@@ -31,13 +31,14 @@ async def serve(weights: Path, *, slots: int = 4, threads: int = 12,
     builder resolves them before it creates a worktree, so a missing manifest
     does not cost a stray branch either.
 
-    The server is stopped on the way out even when the block raises: a leaked
-    llama-server holds the model in memory and the next run pays for it.
+    The server is stopped on the way out even when the block raises, and even
+    when starting it did: a process that came up and never became healthy is
+    still holding the model in memory, and the next run pays for it.
     """
     server = server_mod.server_for(weights, slots=slots, threads=threads,
                                    ctx_per_slot=ctx_per_slot, log_path=log_path)
-    await asyncio.to_thread(server.start)
     try:
+        await asyncio.to_thread(server.start)
         yield f"{server.cfg.base_url}/v1"
     finally:
         await asyncio.to_thread(server.stop)

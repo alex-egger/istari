@@ -197,12 +197,21 @@ def check_irrelevance(base_url: str, model: str) -> Check:
     return Check("irrelevance", True, "no tool call for a non-tool request")
 
 
-def _repeat(name: str, fn, base_url: str, model: str, repeats: int) -> Check:
+def _repeat(name: str, fn, base_url: str, model: str, repeats: int,
+            threshold: float = 0.8) -> Check:
     """Run one check several times and report a rate, not a coin flip.
 
     The 21 GB MoE passed this gate under one server config and failed it under
     another with no change to the model. That is what a single-sample gate does
     to a borderline model, and it is not good enough to delete weights on.
+
+    Two rules, and the verdict uses the same ones. `passed` is the rate against
+    `threshold`, not unanimity: four answers out of five is a rate above 0.8 and
+    the verdict would have called it a pass while the check said fail. And any
+    attempt that never reached the server - error=True - makes the whole check
+    an infrastructure outcome. Two answers and one timeout is not a 67%
+    capability, and reporting it as one is the mistake that once deleted a model
+    on the strength of a slow server.
     """
     results = [fn(base_url, model) for _ in range(repeats)]
     attempts = len(results)
@@ -214,21 +223,27 @@ def _repeat(name: str, fn, base_url: str, model: str, repeats: int) -> Check:
         detail += f"; e.g. {failing[:90]}"
     return Check(
         name=name,
-        passed=successes == attempts,
+        passed=errors == 0 and attempts > 0 and (successes / attempts) >= threshold,
         detail=detail,
-        # Only call it an infrastructure problem if most attempts never answered.
-        error=errors * 2 > attempts,
+        error=errors > 0,
         attempts=attempts,
         successes=successes,
     )
 
 
-def run_gate(base_url: str, model: str, props: dict, repeats: int = 3) -> list[Check]:
+def run_gate(base_url: str, model: str, props: dict, repeats: int = 3,
+             threshold: float = 0.8) -> list[Check]:
+    """Every check, judged by the same threshold verdict() applies.
+
+    `threshold` is threaded through rather than fixed here, so --threshold moves
+    the per-check pass mark and the overall verdict together instead of the two
+    disagreeing about the same three attempts.
+    """
     return [
         template_supports_tools(props),
-        _repeat("single", check_single, base_url, model, repeats),
-        _repeat("multi_turn", check_multi_turn, base_url, model, repeats),
-        _repeat("irrelevance", check_irrelevance, base_url, model, repeats),
+        _repeat("single", check_single, base_url, model, repeats, threshold),
+        _repeat("multi_turn", check_multi_turn, base_url, model, repeats, threshold),
+        _repeat("irrelevance", check_irrelevance, base_url, model, repeats, threshold),
     ]
 
 

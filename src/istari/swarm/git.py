@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 HARNESS_NAME = "istari"
@@ -76,6 +76,50 @@ async def changed_paths(worktree: Path) -> list[str]:
     tracked = await git("diff", "--name-only", "HEAD", cwd=worktree)
     untracked = await git("ls-files", "--others", "--exclude-standard", cwd=worktree)
     return sorted({*filter(None, tracked.splitlines()), *filter(None, untracked.splitlines())})
+
+
+async def head_paths(worktree: Path) -> set[str]:
+    """Every path the commit at HEAD knows, as the repository spells it.
+
+    The difference between this and the untracked half of changed_paths is what
+    a change had to be read for: a path HEAD never had has nothing to have read.
+    """
+    listing = await git("ls-tree", "-r", "--name-only", "HEAD", cwd=worktree)
+    return set(filter(None, listing.splitlines()))
+
+
+async def index_snapshot(worktree: Path, paths: Sequence[str]) -> dict[str, str]:
+    """Stage these paths and return git's index entry for each, keyed by path.
+
+    The index is what a commit takes, so a snapshot of it is what the commit
+    will carry - mode, blob and stage, rather than a timestamp two writes of the
+    same seconds could hide. A path the index no longer holds is absent from the
+    second snapshot, which is how a deleted path becomes a difference.
+
+    A path that was snapshotted and is now gone cannot be staged at all: git
+    refuses a pathspec that matches nothing, and a requested deletion of a file
+    HEAD never knew has nothing to delete. Leaving it out is the honest answer -
+    the caller compares snapshots, and its absence is the difference.
+    """
+    if not paths:
+        return {}
+    tracked = set((await git("ls-files", "--", *paths, cwd=worktree)).splitlines())
+    stageable = [path for path in paths if path in tracked or (worktree / path).exists()]
+    if not stageable:
+        return {}
+    await git("add", "-A", "--", *stageable, cwd=worktree)
+    entries = await git("ls-files", "--stage", "--", *stageable, cwd=worktree)
+    snapshot: dict[str, str] = {}
+    for line in entries.splitlines():
+        meta, _, name = line.partition("\t")
+        if name:
+            snapshot[name] = meta
+    return snapshot
+
+
+def index_drift(before: Mapping[str, str], after: Mapping[str, str]) -> list[str]:
+    """Paths whose index entry differs between two snapshots, sorted."""
+    return sorted(path for path in {*before, *after} if before.get(path) != after.get(path))
 
 
 async def commit_paths(worktree: Path, paths: Sequence[str], message: str) -> str:

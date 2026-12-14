@@ -26,9 +26,25 @@ def write_jsonl(path: Path, cells: list[dict]) -> None:
     path.write_text("".join(json.dumps(c) + "\n" for c in cells))
 
 
-def write_verdict(results: Path, model: str, verdict: str, at: float, slots: int = 1) -> None:
+def write_verdict(results: Path, model: str, verdict: str, at: float, slots: int = 4) -> None:
+    """A gate result at the slot count the cell() fixture measures at."""
     (results / f"verify-{model}-np{slots}.json").write_text(
-        json.dumps({"model": model, "verdict": verdict, "at": at}))
+        json.dumps({"model": model, "slots": slots, "verdict": verdict, "at": at}))
+
+
+def topology_row(model="m", instances=2, per=2, concurrency=4, out=15.7, rss=11.0,
+                 at=1.0, topology=None, **extra):
+    """A row as run_topology writes it: no slots, no concurrency, no server_rss_gb."""
+    row = {
+        "model": model, "instances": instances, "slots_per_instance": per,
+        "total_concurrency": concurrency, "output_tok_s": out, "completed_per_min": 3.35,
+        "ttft_p50_s": 17.2, "ttft_p95_s": 36.5, "wall_s": 143.45, "output_tokens": 2248,
+        "rss_total_gb": rss, "content_requests": 8, "requests": 8, "at": at,
+    }
+    if topology is not None:
+        row["topology"] = topology
+    row.update(extra)
+    return row
 
 
 # ---------- ingestion ----------
@@ -55,12 +71,24 @@ def test_dedupe_keeps_the_newest_row_for_a_repeated_config(tmp_path):
     assert by_conc[1]["output_tok_s"] == 50.0
 
 
-def test_verdicts_ignore_untagged_files_and_keep_the_newest(tmp_path):
+def test_verdicts_ignore_untagged_files_and_keep_the_newest_per_config(tmp_path):
     write_verdict(tmp_path, "m", "pass", at=100.0, slots=1)
     write_verdict(tmp_path, "m", "fail", at=200.0, slots=4)
+    # A re-run of np4: the newer verdict for that slot count wins.
+    write_verdict(tmp_path, "m", "pass", at=300.0, slots=4)
     # The pre-np generation, which must not be read at all.
     (tmp_path / "verify-m.json").write_text(json.dumps({"model": "m", "verdict": "pass", "at": 999.0}))
-    assert report.load_verdicts(tmp_path)["m"]["verdict"] == "fail"
+    by_slots = report.load_verdicts(tmp_path)["m"]
+    assert sorted(by_slots) == [1, 4]
+    assert by_slots[1]["verdict"] == "pass"
+    assert by_slots[4]["verdict"] == "pass", "the newest np4 verdict must win"
+
+
+def test_a_verdict_without_its_slots_in_the_document_still_finds_its_slot_count(tmp_path):
+    """The files written before cmd_verify recorded slots must still be read."""
+    (tmp_path / "verify-m-np2.json").write_text(
+        json.dumps({"model": "m", "verdict": "pass", "at": 1.0}))
+    assert report.load_verdicts(tmp_path)["m"][2]["verdict"] == "pass"
 
 
 def test_best_cell_picks_the_highest_throughput():
@@ -68,6 +96,108 @@ def test_best_cell_picks_the_highest_throughput():
     assert best is not None
     assert best["output_tok_s"] == 90.0
     assert report.best_cell([]) is None
+
+
+def test_best_cell_prefers_a_usable_cell_and_reports_what_it_skipped():
+    peak = cell(out=900.0, throttled=True)
+    slowly = cell(out=90.0, concurrency=1)
+    best, skipped = report.pick_cell([peak, slowly])
+    assert best is slowly, "a throttled cell is wrong rather than fast"
+    assert skipped is peak
+
+
+def test_best_cell_falls_back_to_the_peak_when_nothing_is_usable():
+    only = cell(out=900.0, throttled=True)
+    best, skipped = report.pick_cell([only])
+    assert best is only, "the row must still appear, with its flag"
+    assert skipped is None
+
+# ---------- topology rows ----------
+
+def test_dedupe_keeps_each_topology_apart():
+    # Regression: keyed on (model, slots, concurrency), all four scale rows
+    # collapsed into one and three measurements disappeared from the ranking.
+    rows = [topology_row(topology=spec, at=float(index))
+            for index, spec in enumerate(["1x4", "2x2", "4x1", "2x2@12"])]
+    kept = report.dedupe_newest(rows)
+    assert sorted(c["topology"] for c in kept) == ["1x4", "2x2", "2x2@12", "4x1"]
+
+
+def test_dedupe_still_keeps_the_newest_run_of_one_topology():
+    older = topology_row(topology="1x4", out=33.8, at=1.0)
+    newer = topology_row(topology="1x4", out=30.0, at=2.0)
+    assert [c["output_tok_s"] for c in report.dedupe_newest([older, newer])] == [30.0]
+
+
+def test_a_topology_row_ranks_with_its_own_slots_concurrency_and_memory(tmp_path):
+    write_jsonl(tmp_path / "m-scale.jsonl",
+                [topology_row(topology="2x2", out=15.67, rss=11.43, concurrency=4)])
+    row = report.rank(tmp_path)[0]
+    assert (row.slots, row.concurrency) == (4, 4), "slots and load sum over the instances"
+    assert row.rss_measured_gb == 11.43, "memory sums, it does not vanish"
+    assert row.tok_s_per_gb == pytest.approx(15.67 / 11.43, rel=0.01)
+    assert any("2 instances x 2 slots" in note for note in row.notes)
+
+
+def test_a_topology_row_is_throttled_when_an_instance_was(tmp_path):
+    hot = topology_row(topology="2x2", out=90.0)
+    hot["cells"] = [{"telemetry": {"throttled": True}}, {"telemetry": {"throttled": False}}]
+    write_jsonl(tmp_path / "m-scale.jsonl", [hot, topology_row(topology="4x1", out=11.9)])
+    assert report.rank(tmp_path)[0].out_tok_s == 11.9
+
+
+# ---------- a verdict belongs to a configuration ----------
+
+def test_the_verdict_belongs_to_the_best_cells_slot_count(tmp_path):
+    write_jsonl(tmp_path / "m.jsonl", [cell(model="m", slots=4, concurrency=4)])
+    write_verdict(tmp_path, "m", "pass", at=100.0, slots=1)
+    write_verdict(tmp_path, "m", "fail", at=200.0, slots=4)
+    assert report.rank(tmp_path)[0].verdict == "fail", "np1's pass is not np4's verdict"
+
+
+def test_a_verdict_for_another_slot_count_leaves_the_row_unknown(tmp_path):
+    write_jsonl(tmp_path / "m.jsonl", [cell(model="m", slots=4, concurrency=4)])
+    write_verdict(tmp_path, "m", "pass", at=100.0, slots=1)
+    row = report.rank(tmp_path)[0]
+    assert row.verdict == "unknown"
+    assert any("np1, not np4" in note for note in row.notes)
+
+
+def test_recommend_calls_an_unmatched_configuration_unverified(tmp_path):
+    write_jsonl(tmp_path / "m.jsonl", [cell(model="m", slots=4, concurrency=4)])
+    write_verdict(tmp_path, "m", "pass", at=100.0, slots=1)
+    lines = report.recommend(report.rank(tmp_path))
+    assert any("unverified: m" in line for line in lines)
+
+
+# ---------- a usable cell is the one that ranks ----------
+
+def test_a_throttled_faster_cell_is_not_the_headline_rate(tmp_path):
+    write_jsonl(tmp_path / "m.jsonl", [
+        cell(model="m", out=90.0, throttled=True),
+        cell(model="m", concurrency=1, out=30.0),
+    ])
+    row = report.rank(tmp_path)[0]
+    assert row.out_tok_s == 30.0
+    assert row.produces_content is True
+    assert any("90.0" in note and "was skipped" in note for note in row.notes)
+
+
+def test_a_content_free_faster_cell_is_not_the_headline_rate(tmp_path):
+    write_jsonl(tmp_path / "m.jsonl", [
+        cell(model="m", out=200.0, content_requests=0),
+        cell(model="m", concurrency=1, out=20.0),
+    ])
+    row = report.rank(tmp_path)[0]
+    assert row.out_tok_s == 20.0
+    assert any("200.0" in note and "no content" in note for note in row.notes)
+
+
+def test_a_cell_with_no_server_usage_is_noted_not_trusted(tmp_path):
+    write_jsonl(tmp_path / "m.jsonl", [cell(model="m", out=0.0, usage_missing=4)])
+    row = report.rank(tmp_path)[0]
+    assert row.out_tok_s == 0.0
+    assert any("usage block" in note for note in row.notes), "a zero rate needs its reason"
 
 
 # ---------- ranking ----------

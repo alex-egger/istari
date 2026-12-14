@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import math
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -25,22 +24,32 @@ from typing import Final, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from istari.agent.charter import CHARTER
+from istari.tokens import DEFAULT_MAX_TOKENS, estimate_tokens
 
 from .journal import Journal, JournalEntry
 
 type TaskState = Literal["pending", "running", "answered", "failed"]
 
-CHARS_PER_TOKEN: Final[float] = 3.5
-
 DEFAULT_SCRATCHPAD_TOKENS: Final[int] = 4_096
 """What a run's transcript is expected to grow by.
 
-The tool caps were sized for this: a read defaults to 2 KB and a search to 20
-matches of 160 characters, because six 8 KB reads asked for 8480 tokens of an
-8192-token slot. It is a budget rather than a guarantee - eight wide searches
-can still exhaust a slot, and then the run stops as context_exhausted, which is
-a named outcome rather than a crash.
+The tool caps were sized for this: one result may take a sixth of a slot, and a
+run is expected to spend well under eight of them. It is a budget rather than a
+guarantee - a run that reads wide can still exhaust a slot, and then the context
+budget refuses the next read so the run can report instead of overflowing.
 """
+
+DEFAULT_SCHEMA_TOKENS: Final[int] = 574
+"""What the tool schemas and the report schema cost a prompt.
+
+Measured from the real schemas - three read tools and Artifact, as the model's
+chat template renders them - rather than guessed, and kept honest by a test that
+recomputes it and allows a tenth either way, because the number is an estimate
+of a prompt no tokenizer here can count.
+"""
+
+DEFAULT_OVERHEAD_TOKENS: Final[int] = DEFAULT_SCHEMA_TOKENS + DEFAULT_MAX_TOKENS
+"""What a slot holds before the transcript starts: the schemas, and one call's output."""
 
 
 class Task(BaseModel):
@@ -77,17 +86,6 @@ StartSink = Callable[[Task], Awaitable[None] | None]
 FinishSink = Callable[[TaskResult], Awaitable[None] | None]
 
 
-def estimate_tokens(text: str) -> int:
-    """Tokens for text, without a tokenizer.
-
-    A character ratio is the honest answer: the scheduler has no model's
-    tokenizer, and a crude estimate is only dangerous when it is optimistic.
-    3.5 characters per token is conservative for English and code, so the
-    estimate errs towards refusing work that would have fitted.
-    """
-    return math.ceil(len(text) / CHARS_PER_TOKEN)
-
-
 async def _emit(sink: Callable[..., Awaitable[None] | None] | None, value: object) -> None:
     if sink is None:
         return
@@ -102,11 +100,13 @@ class Scheduler:
     def __init__(self, *, slots: int = 4, ctx_per_slot: int = 8192,
                  charter: str = CHARTER,
                  scratchpad_tokens: int = DEFAULT_SCRATCHPAD_TOKENS,
+                 overhead_tokens: int = DEFAULT_OVERHEAD_TOKENS,
                  journal: Journal | None = None) -> None:
         self.slots = slots
         self.ctx_per_slot = ctx_per_slot
         self.charter = charter
         self.scratchpad_tokens = scratchpad_tokens
+        self.overhead_tokens = overhead_tokens
         self.journal = journal
         self._queue: deque[Task] = deque()
         self._running: dict[str, Task] = {}
@@ -116,9 +116,16 @@ class Scheduler:
     # ---------- admission ----------
 
     def required_tokens(self, prompt: str) -> int:
-        """What one run of this prompt needs in a slot, in tokens."""
+        """What one run of this prompt needs in a slot, in tokens.
+
+        The charter, the prompt, the schemas the model is shown, the output one
+        call may produce, and the transcript the run is expected to grow by. The
+        first version left out the schemas and the output: it admitted every
+        run of a measured slice at about 4,300 of 8,192 tokens, and three of the
+        eight then exhausted the slot this check exists to protect.
+        """
         return (estimate_tokens(self.charter) + estimate_tokens(prompt)
-                + self.scratchpad_tokens)
+                + self.overhead_tokens + self.scratchpad_tokens)
 
     async def submit(self, task: Task) -> None:
         """Queue a task.
@@ -140,7 +147,8 @@ class Scheduler:
                 f"task {task.id!r} needs about {needed} tokens of a "
                 f"{self.ctx_per_slot}-token slot "
                 f"({estimate_tokens(self.charter)} charter + "
-                f"{estimate_tokens(task.prompt)} prompt + {self.scratchpad_tokens} scratchpad); "
+                f"{estimate_tokens(task.prompt)} prompt + {self.overhead_tokens} schemas and output + "
+                f"{self.scratchpad_tokens} scratchpad); "
                 "shorten the prompt or raise the context per slot")
         self._seen.add(task.id)
         self._queue.append(task)

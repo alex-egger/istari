@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 
+from . import provenance
 from .cell import run_cell
 from .server import ServerLike
 
@@ -61,4 +62,15 @@ async def run_topology(servers: Sequence[ServerLike], model: str, corpus: list[d
         "reasoning_only_requests": sum(c["reasoning_only_requests"] for c in cells),
         "truncated_requests": sum(c["truncated_requests"] for c in cells),
         "cells": cells,
+        # The scored requests across every instance, so a note about a missing
+        # usage block has a denominator.
+        "requests": requests,
+        # Summed, not averaged: one instance whose server omitted usage makes
+        # the aggregate rate partly unmeasured, and the row must say so.
+        "usage_missing": sum(c.get("usage_missing", 0) for c in cells),
+        "retries": sum(c.get("retries", 0) for c in cells),
+        # The aggregate is only as traceable as its instances, so it carries the
+        # same provenance keys the cells do. Instances of one topology share
+        # them; the first one speaks for the row.
+        **(provenance.carry(cells[0]) if cells else {}),
     }

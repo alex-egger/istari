@@ -20,11 +20,16 @@ bench-results/*.log
 .env
 .env.toml
 
+# A scratch script at the repo root that prints the keys in .env.toml. It is
+# kept on disk and out of git: importing or running it dumps credentials.
+/dotenv.py
+
 # Agent worktrees, and the run records that carry file contents from a run
 .worktrees/
 bench-results/agent-*.jsonl
 bench-results/build-*.jsonl
 bench-results/swarm-*.jsonl
+bench-results/eval-*.jsonl
 
 # Full trajectories: untruncated tool results, so they carry file contents too
 bench-results/trajectories/

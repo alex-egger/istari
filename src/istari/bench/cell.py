@@ -5,9 +5,15 @@ cell records raw totals beside the rates - several cells can then be aggregated
 without dividing back out of a rounded rate - and records what would make the
 number untrustworthy instead of hiding it. A cell that produced no content was
 not measuring the workload at all, and a cell the telemetry flags as throttled
-is wrong rather than slow.
+is wrong rather than slow. A server that omits its usage block reports no tokens
+and is recorded as such rather than as a model that generated nothing.
 
 Warm-up requests absorb page faults and the prompt cache, and are never scored.
+
+The samplers that produce a cell's CPU, RSS and thermal record are owned by the
+body that measures, and are stopped and reaped in a `finally`: one failed
+request used to leave the RSS sampler and the thermal watcher sampling for the
+rest of the process, and abort every concurrency level after it.
 """
 
 from __future__ import annotations
@@ -18,10 +24,17 @@ import time
 import httpx
 import psutil
 
+from . import provenance
 from .client import Sample, one_request
 from .server import ServerLike
 from .stats import pct
 from .telemetry import ThermalMonitor
+
+# A hung server must not hang the sweep. toolcall.chat already holds 600 s for
+# one request; the cell used httpx.Timeout(None), so a server that stopped
+# answering held the sweep until someone killed the process and left the cell
+# that never came back unexplained.
+REQUEST_TIMEOUT_S = 600.0
 
 
 async def _sample_resources(server: ServerLike, stop: asyncio.Event,
@@ -35,7 +48,8 @@ async def _sample_resources(server: ServerLike, stop: asyncio.Event,
 
 
 async def run_cell(server: ServerLike, model: str, corpus: list[dict], concurrency: int,
-                   repeats: int = 3, warmup: int = 2, temperature: float = 0.0) -> dict:
+                   repeats: int = 3, warmup: int = 2, temperature: float = 0.0,
+                   seed: int = 0) -> dict:
     url = f"{server.cfg.base_url}/v1/chat/completions"
     max_tokens = int(corpus[0].get("max_tokens") or 0) if corpus else 0
     sem = asyncio.Semaphore(concurrency)
@@ -45,23 +59,35 @@ async def run_cell(server: ServerLike, model: str, corpus: list[dict], concurren
     thermal = ThermalMonitor()
     psutil.cpu_percent(interval=None)  # prime, otherwise the first reading is 0.0
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(None), limits=limits) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(REQUEST_TIMEOUT_S),
+                                 limits=limits) as client:
         sampler = asyncio.create_task(_sample_resources(server, stop, resources))
         watcher = asyncio.create_task(thermal.watch(stop))
-        # Warm-up absorbs page faults and the prompt cache; it is never scored.
-        await asyncio.gather(
-            *(one_request(client, url, model, corpus[i % len(corpus)], sem, temperature)
-              for i in range(warmup))
-        )
-        samples: list[Sample] = []
-        start = time.perf_counter()
-        for _ in range(repeats):
-            samples += await asyncio.gather(
-                *(one_request(client, url, model, req, sem, temperature) for req in corpus)
+        try:
+            # Warm-up absorbs page faults and the prompt cache; it is never scored.
+            await asyncio.gather(
+                *(one_request(client, url, model, corpus[i % len(corpus)], sem, temperature,
+                              seed=seed)
+                  for i in range(warmup))
             )
-        wall = time.perf_counter() - start
-        stop.set()
-        await asyncio.gather(sampler, watcher)
+            samples: list[Sample] = []
+            start = time.perf_counter()
+            for _ in range(repeats):
+                samples += await asyncio.gather(
+                    *(one_request(client, url, model, req, sem, temperature, seed=seed)
+                      for req in corpus)
+                )
+            wall = time.perf_counter() - start
+        finally:
+            # Always stop and reap both tasks, on the failure path too. Setting
+            # the event only on success leaked two tasks per failed cell and
+            # left the summary reading a half-finished sample list.
+            stop.set()
+            for task in (sampler, watcher):
+                task.cancel()
+            # gather(return_exceptions=True) so a cancelled task cannot replace
+            # the real exception the caller needs to see.
+            await asyncio.gather(sampler, watcher, return_exceptions=True)
 
     cfg = server.cfg
     out_tokens = sum(s.output_tokens for s in samples)
@@ -103,4 +129,9 @@ async def run_cell(server: ServerLike, model: str, corpus: list[dict], concurren
         "cpu_pct_mean": round(sum(cpu) / len(cpu), 1),
         "server_rss_gb": round(max(rss) / 2**30, 2),
         "telemetry": thermal.report(),
+        # A rate is only comparable to one from the same server flags, weight
+        # file and machine, so every cell carries that provenance.
+        "usage_missing": sum(1 for s in samples if not s.saw_usage),
+        "retries": sum(s.retries for s in samples),
+        **provenance.for_cell(cfg, warmup=warmup, repeats=repeats, seed=seed, model=model),
     }

@@ -4,6 +4,13 @@ A branch is merged only when the task that produced it passed deterministic
 validation. A failed verdict is an outcome rather than an exception, so a run
 keeps going with the agents that did pass.
 
+The states are distinct on purpose. "rejected" means the verdict or the branch
+said no before any git work happened; "conflict" means the branch could not be
+integrated cleanly and the merge was aborted; "failed" means the integration
+itself broke - a git command raised and there is nothing useful to report about
+the branch. A caller that cannot tell "the branch conflicts" from "the queue
+could not run at all" cannot tell a code problem from a machine problem.
+
 The queue never moves a branch you have checked out. It integrates into a fresh
 scratch branch, created from the target in its own worktree and removed
 afterwards, and reports that branch's name: reviewing it, and merging it into
@@ -24,7 +31,7 @@ from istari.agent.validate import Verdict
 
 from .git import GitError, git, ref_exists
 
-type MergeState = Literal["queued", "merged", "rejected", "conflict"]
+type MergeState = Literal["queued", "merged", "rejected", "conflict", "failed"]
 
 
 class MergeOutcome(BaseModel):

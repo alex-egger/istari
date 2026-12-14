@@ -22,6 +22,20 @@ async def test_acquire_gives_the_agent_its_own_checkout(tmp_path: Path) -> None:
     assert (repo / "a.py").read_text(encoding="utf-8") == "VALUE = 1\n", "the main checkout is untouched"
 
 
+async def test_acquire_cuts_the_branch_from_the_base_it_is_given(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    run_git(repo, "checkout", "-q", "-b", "feature")
+    (repo / "a.py").write_text("VALUE = 99\n", encoding="utf-8")
+    run_git(repo, "commit", "-qam", "feature work")
+    pool = WorktreePool(repo)
+
+    from_main = await pool.acquire("agent-1", "istari/from-main", base_ref="main")
+    from_feature = await pool.acquire("agent-2", "istari/from-feature", base_ref="feature")
+
+    assert (from_main.path / "a.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert (from_feature.path / "a.py").read_text(encoding="utf-8") == "VALUE = 99\n"
+
+
 async def test_an_edit_in_the_worktree_does_not_reach_the_main_checkout(tmp_path: Path) -> None:
     repo = init_repo(tmp_path)
     worktree = await (WorktreePool(repo)).acquire("agent-1", "istari/agent-1")

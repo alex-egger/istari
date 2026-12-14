@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from fake_llama import FakeLlama
 from langchain_anthropic import ChatAnthropic
 from langchain_openai import ChatOpenAI
-from openai import APIStatusError, APITimeoutError
 
-from istari.agent.provider import ProviderConfig, build_model, resolve_config
+from istari.agent.provider import (
+    ProviderConfig,
+    build_model,
+    refuses_stream_options,
+    resolve_config,
+    without_stream_usage,
+)
 
 
 def test_local_is_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -66,6 +73,20 @@ def test_anthropic_model_is_built_without_a_request(monkeypatch: pytest.MonkeyPa
     assert type(model).__name__ == "ChatAnthropic"
 
 
+def test_anthropic_is_pointed_at_the_base_url_it_is_given(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+
+    model = build_model(resolve_config("anthropic", model="claude-test",
+                                       base_url="http://127.0.0.1:9"))
+
+    assert isinstance(model, ChatAnthropic)
+    # The SDK client is what sends the request: a value that stopped at the
+    # langchain model would be a decoration rather than an endpoint, and the
+    # request would go to api.anthropic.com whatever the base URL said.
+    assert str(model._client.base_url) == "http://127.0.0.1:9"
+
+
 def test_openai_base_url_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-not-a-real-key")
     monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
@@ -92,6 +113,38 @@ def test_anthropic_does_not_inherit_the_openai_base_url(monkeypatch: pytest.Monk
     monkeypatch.setenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
 
     assert resolve_config("anthropic").base_url is None
+
+
+# ---------- what a stream is asked for ----------
+
+def test_a_stream_is_asked_for_its_usage_and_the_copy_is_not(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The context budget reads usage, and a gateway that refuses the field gets a copy that does not ask."""
+    model = build_model(resolve_config("local"))
+    assert isinstance(model, ChatOpenAI)
+    assert model.stream_usage is True
+
+    unasked = without_stream_usage(model)
+
+    assert unasked is not None and getattr(unasked, "stream_usage", None) is False
+    assert model.stream_usage is True, "one gateway's refusal must not change what the next run sends"
+    assert without_stream_usage(unasked) is None, "a model that does not ask has nothing to take back"
+    assert without_stream_usage(object()) is None  # ty: ignore[invalid-argument-type]
+
+
+class _Refusal(Exception):
+    """What a client raises for a status it will not retry."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status
+
+
+def test_only_a_400_that_names_the_field_is_a_refusal() -> None:
+    assert refuses_stream_options(
+        _Refusal(400, "Unrecognized request argument supplied: stream_options"))
+    assert not refuses_stream_options(_Refusal(400, "context length exceeded"))
+    assert not refuses_stream_options(_Refusal(500, "stream_options"))
 
 
 # ---------- resilience ----------
@@ -130,11 +183,15 @@ def test_a_hung_server_ends_the_call_instead_of_hanging_the_run(retries: int,
                                                                 attempts: int) -> None:
     with FakeLlama(hang_s=1.0) as fake:
         model = build_model(_config(fake), timeout_s=0.2, max_retries=retries)
+        started = time.perf_counter()
 
         # Without the timeout this call would succeed, a second later.
-        with pytest.raises(APITimeoutError):
+        with pytest.raises(Exception, match="timed out"):
             model.invoke("hello")
 
+        elapsed = time.perf_counter() - started
+
+    assert elapsed < 1.0, "the call ended on the timeout, not on the server's answer"
     assert len(fake.requests) == attempts, "a timed-out call is retried too"
 
 
@@ -143,7 +200,7 @@ def test_a_transient_failure_is_retried_as_often_as_asked(retries: int, attempts
     with FakeLlama(fail_status=500) as fake:
         model = build_model(_config(fake), max_retries=retries)
 
-        with pytest.raises(APIStatusError):
+        with pytest.raises(Exception, match="500"):
             model.invoke("hello")
 
-    assert len(fake.requests) == attempts, "the SDK default would have made three attempts"
+    assert len(fake.requests) == attempts, "the client default would have made three attempts"

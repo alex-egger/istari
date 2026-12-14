@@ -28,7 +28,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                                    log_path=log)
     with server:
         checks = toolcall.run_gate(server.cfg.base_url, args.model, server.props(),
-                                   repeats=args.repeats)
+                                   repeats=args.repeats, threshold=args.threshold)
     for check in checks:
         mark = "ERR " if check.error else ("PASS" if check.passed else "FAIL")
         print(f"  {mark}  {check.name:<12} {check.successes}/{check.attempts:<4} {check.detail}",

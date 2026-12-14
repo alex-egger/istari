@@ -22,6 +22,8 @@ from istari.bench import fetch as fetch_mod
 from istari.builder import cli as build_cli
 from istari.builder.record import BuildRecord
 from istari.swarm import cli as swarm_cli
+from istari.tokens import DEFAULT_MAX_TOKENS
+from istari.tui import cli as tui_cli
 
 PASSING = Verdict.of([Finding(name="produced", passed=True, detail="structured artifact returned")])
 FAILING = Verdict.of([Finding(name="produced", passed=False, detail="no structured artifact")])
@@ -38,7 +40,34 @@ def test_the_three_front_ends_share_their_model_and_serving_defaults() -> None:
         assert (args.provider, args.model, args.base_url) == (None, None, None)
         assert args.steps == DEFAULT_MAX_STEPS
         assert (args.slots, args.threads, args.ctx_per_slot) == (4, 12, 8192)
+        assert (args.max_tokens, args.temperature) == (DEFAULT_MAX_TOKENS, 0.0)
     assert swarm_cli._parse(["q1", "q2"]).task == ["q1", "q2"]
+
+
+async def test_a_configuration_error_is_a_message_and_exit_2(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    args = agent_cli._parse(["ask", "a question", "--provider", "openai"])
+
+    assert await agent_cli.cmd_ask(args) == 2
+    assert "cannot reach a model" in capsys.readouterr().err
+    assert await swarm_cli._amain(["q1", "--provider", "openai"]) == 2
+    assert "cannot reach a model" in capsys.readouterr().err
+    assert await build_cli._amain(["a change", "--provider", "openai"]) == 2
+    assert "cannot reach a model" in capsys.readouterr().err
+
+
+def test_the_tui_does_not_start_without_a_model(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(tui_cli, "IstariApp",
+                        lambda *args, **kwargs: pytest.fail("no app without a model"))
+
+    assert tui_cli.main(["--provider", "openai"]) == 2
+    assert "cannot reach a model" in capsys.readouterr().err
 
 
 def test_a_flag_helper_keeps_the_help_it_is_given() -> None:

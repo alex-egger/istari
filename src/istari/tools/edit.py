@@ -27,6 +27,15 @@ from .repo import SKIP_DIRS, dump_payload, fail_payload, resolve_in_root
 # write, and an 8192-token slot has to hold the file plus the transcript.
 MAX_WRITE_BYTES: Final[int] = 20_000
 
+CONTENT_TOOLS: Final[frozenset[str]] = frozenset({"write_file", "edit_file"})
+"""The tools whose arguments carry file content.
+
+A token sink is given the name of one of these and nothing else: a step
+withholds the content of a secrets file from the screen, and a piece that has
+already been printed cannot be withheld. The step shows the call, redacted,
+once it is complete. A new write tool belongs here for the same reason.
+"""
+
 
 class WriteFileResult(BaseModel):
     model_config = ConfigDict(extra="forbid")

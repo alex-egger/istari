@@ -7,15 +7,17 @@ model is replaced, and a base URL is given so no server is started.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fake_chat import ScriptedChatModel, artifact_call, tool_call
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, BaseMessage
 from pydantic import SecretStr
 
 import istari.harness as harness_mod
 from istari.agent.provider import ProviderConfig
 from istari.agent.schema import StepRecord
+from istari.agent.stream import StreamEvent, Token
 from istari.harness import Harness, open_harness
 from istari.swarm.journal import Journal
 
@@ -25,14 +27,29 @@ def _repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
+class Answering(ScriptedChatModel):
+    """Reads the file, then reports - the shortest run that ends answered.
+
+    The reply follows what the model was shown rather than a script index,
+    because the tasks of a swarm share one model and their calls interleave: a
+    scripted model hands the second task its report before it has read
+    anything, and the verdict then rightly fails it for citing what it never
+    opened.
+    """
+
+    def _next(self, messages: list[BaseMessage], **kwargs: Any) -> AIMessage:
+        self.calls.append(list(messages))
+        self.bound.append([str(getattr(tool, "name", tool)) for tool in kwargs.get("tools") or []])
+        if any(getattr(message, "type", "") == "tool" for message in messages):
+            return AIMessage(content="", tool_calls=[artifact_call(
+                {"summary": "The file says the answer is 42.", "files_touched": ["notes.md"],
+                 "risks": ["none"], "confidence": 0.9})])
+        return AIMessage(content="", tool_calls=[
+            tool_call("read_file", {"path": "notes.md"}, "c1")])
+
+
 def _answering_model() -> ScriptedChatModel:
-    """Reads the file, then reports - the shortest run that ends answered."""
-    return ScriptedChatModel(script=[
-        AIMessage(content="", tool_calls=[tool_call("read_file", {"path": "notes.md"}, "c1")]),
-        AIMessage(content="", tool_calls=[artifact_call(
-            {"summary": "The file says the answer is 42.", "files_touched": ["notes.md"],
-             "risks": ["none"], "confidence": 0.9})]),
-    ])
+    return Answering()
 
 
 def _config() -> ProviderConfig:
@@ -63,6 +80,17 @@ async def test_ask_returns_the_run_its_steps_and_the_verdict(tmp_path: Path) -> 
     assert steps, "the front end is shown every step as it happens"
 
 
+async def test_ask_shows_a_caller_what_the_model_is_doing(tmp_path: Path) -> None:
+    seen: list[StreamEvent] = []
+
+    async with _harness(_answering_model(), _repo(tmp_path)) as harness:
+        result = await harness.ask("what does notes.md say?", on_token=seen.append)
+
+    assert result.run.stopped == "answered"
+    assert [event.kind for event in seen] == ["start", "token", "finish"] * 2
+    assert [event.tool for event in seen if isinstance(event, Token)] == ["read_file", "Artifact"]
+
+
 async def test_swarm_runs_every_task_and_reports_a_verdict_for_each(tmp_path: Path) -> None:
     model = _answering_model()
     started: list[str] = []
@@ -83,6 +111,41 @@ async def test_swarm_runs_every_task_and_reports_a_verdict_for_each(tmp_path: Pa
     assert sorted(started) == ["task-1", "task-2"]
     assert sorted(finished) == ["task-1", "task-2"]
     assert set(seen) == {"task-1", "task-2"}, "interleaved steps stay labelled by task"
+
+
+async def test_swarm_keeps_what_each_task_s_model_is_doing_labelled(tmp_path: Path) -> None:
+    seen: list[tuple[str, str]] = []
+
+    async def on_token(task_id: str, event: StreamEvent) -> None:
+        seen.append((task_id, event.kind))
+
+    async with _harness(_answering_model(), _repo(tmp_path), slots=2) as harness:
+        await harness.swarm(["first question", "second question"], on_token=on_token)
+
+    assert {task_id for task_id, kind in seen if kind == "token"} == {"task-1", "task-2"}
+    assert all(kind in {"start", "token", "finish"} for _, kind in seen)
+
+
+async def test_tasks_can_be_named_by_the_caller(tmp_path: Path) -> None:
+    model = _answering_model()
+
+    async with _harness(model, _repo(tmp_path), slots=2) as harness:
+        outcome = await harness.swarm(["first question", "second question"],
+                                      ids=["alpha", "beta"])
+
+    assert [result.task.id for result in outcome.results] == ["alpha", "beta"]
+    assert set(outcome.runs) == {"alpha", "beta"}
+    assert set(outcome.verdicts) == {"alpha", "beta"}
+
+
+async def test_ids_that_do_not_match_the_tasks_are_refused(tmp_path: Path) -> None:
+    model = _answering_model()
+
+    async with _harness(model, _repo(tmp_path)) as harness:
+        with pytest.raises(ValueError, match="1 ids for 2 tasks"):
+            await harness.swarm(["first question", "second question"], ids=["only-one"])
+
+    assert model.calls == [], "a mismatch is found before anything runs"
 
 
 async def test_the_swarm_journal_records_what_the_scheduler_did(tmp_path: Path) -> None:
@@ -108,21 +171,42 @@ async def test_a_task_that_cannot_fit_a_slot_is_refused_before_anything_runs(
         "discovering it as a context overflow halfway through is the expensive way to learn it")
 
 
-async def test_the_callers_timeout_and_retries_reach_the_model_it_builds(
+async def test_the_callers_settings_reach_the_model_it_builds(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     seen: dict[str, object] = {}
 
-    def recording_build(config: ProviderConfig, *, timeout_s: float, max_retries: int):
-        seen.update(timeout_s=timeout_s, max_retries=max_retries)
+    def recording_build(config: ProviderConfig, *, timeout_s: float, max_retries: int,
+                        max_tokens: int, temperature: float):
+        seen.update(timeout_s=timeout_s, max_retries=max_retries,
+                    max_tokens=max_tokens, temperature=temperature)
         return _answering_model()
 
     monkeypatch.setattr(harness_mod, "build_model", recording_build)
     config = _config()
 
     async with open_harness(config, base_url=config.base_url, root=_repo(tmp_path),
-                           timeout_s=12.5, max_retries=5) as harness:
-        assert seen == {"timeout_s": 12.5, "max_retries": 5}
+                           timeout_s=12.5, max_retries=5, max_tokens=2048,
+                           temperature=0.2) as harness:
+        assert seen == {"timeout_s": 12.5, "max_retries": 5,
+                        "max_tokens": 2048, "temperature": 0.2}
         assert isinstance(harness, Harness)
+
+
+async def test_a_bigger_output_cap_is_held_back_before_a_task_is_admitted(
+        tmp_path: Path) -> None:
+    prompt = "x" * 7_000  # fits a slot under the default cap, not under a 4,096-token one
+
+    async with _harness(_answering_model(), _repo(tmp_path)) as harness:
+        outcome = await harness.swarm([prompt])
+
+    assert [result.task.state for result in outcome.results] == ["answered"]
+
+    config = _config()
+    async with open_harness(config, base_url=config.base_url, root=_repo(tmp_path),
+                            model_factory=lambda _cfg: _answering_model(),
+                            max_tokens=4096) as harness:
+        with pytest.raises(ValueError, match="needs about"):
+            await harness.swarm([prompt])
 
 
 async def test_missing_weights_cost_a_message_before_anything_starts(

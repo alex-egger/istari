@@ -19,7 +19,7 @@ commands:
   build    let an agent change a repository in its own worktree, and merge on a verdict
   swarm    run several agent tasks at once on one shared llama.cpp server
   tui      drive one agent or a whole swarm from a terminal UI
-  tune     the question set a fine-tune is measured against, and its answer keys
+  tune     the question set a fine-tune is measured against, and the evaluation that scores a model on it
 
 Run 'istari <command> --help' for the options of one command."""
 

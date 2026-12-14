@@ -5,8 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from istari.agent.provider import resolve_config
-from istari.cli import add_capture_args, add_model_args, add_serving_args
+from istari.cli import add_capture_args, add_model_args, add_serving_args, model_config
 from istari.envfile import load as load_env_file
 from istari.harness import open_harness
 from istari.results import trajectories_dir
@@ -27,14 +26,17 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     load_env_file()
     args = _parse(argv)
-    config = resolve_config(args.provider, args.model, args.base_url)
+    config = model_config(args)
+    if config is None:
+        return 2
     root = Path(args.root).resolve()
 
     def opener():
         return open_harness(config, base_url=args.base_url, root=root, steps=args.steps,
                             slots=args.slots, threads=args.threads,
                             ctx_per_slot=args.ctx_per_slot, timeout_s=args.timeout,
-                            max_retries=args.retries,
+                            max_retries=args.retries, max_tokens=args.max_tokens,
+                            temperature=args.temperature,
                             trajectories=trajectories_dir(args.trajectory))
 
     IstariApp(opener).run()

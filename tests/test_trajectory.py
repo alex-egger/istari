@@ -45,6 +45,7 @@ from istari.builder import cli as build_cli
 from istari.harness import RunResult, open_harness
 from istari.results import trajectories_dir
 from istari.swarm import cli as swarm_cli
+from istari.tokens import DEFAULT_MAX_TOKENS
 from istari.tui import cli as tui_cli
 
 SECRET = "sk-this-must-never-be-archived"
@@ -346,12 +347,13 @@ async def test_the_harness_records_a_run_and_the_verdict_that_judged_it(
     assert isinstance(start, RunStart)
     assert start.serving == {"base_url": "http://127.0.0.1:9/v1", "slots": 4,
                              "threads": 12, "ctx_per_slot": 8192}
+    assert start.max_tokens == DEFAULT_MAX_TOKENS
     assert isinstance(end, RunEnd)
     assert isinstance(verdict, VerdictEntry)
     assert verdict.passed
     assert [finding["name"] for finding in verdict.findings] == [
         "produced", "summary_nonempty", "confidence_in_range", "files_exist",
-        "paths_inside_root"]
+        "paths_inside_root", "cited_were_read"]
 
 
 async def test_nothing_is_recorded_unless_it_is_asked_for(

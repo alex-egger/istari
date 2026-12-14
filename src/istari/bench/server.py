@@ -6,8 +6,10 @@ cell gets its own server rather than a shared one.
 
 from __future__ import annotations
 
+import atexit
 import socket
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -85,11 +87,22 @@ class ServerLike(Protocol):
 
 
 class LlamaServer:
+    """One llama-server process, started once and stopped once.
+
+    start and stop are safe to call from different threads - the agent harness
+    runs both in a worker thread - and stop is safe to call twice: once by the
+    block that owns the server and once by the reaper below. A stop that
+    arrives while start is still waiting for the server to become healthy ends
+    that wait with what happened rather than with "exited early".
+    """
+
     def __init__(self, cfg: ServerConfig, log_path: Path | None = None) -> None:
         self.cfg = cfg
         self.log_path = log_path
         self.proc: subprocess.Popen | None = None
         self._log = None
+        self._lock = threading.Lock()
+        self._stopping = False
 
     def __enter__(self) -> Self:
         self.start()
@@ -99,19 +112,28 @@ class LlamaServer:
         self.stop()
 
     def start(self, timeout: float = 600.0) -> None:
-        if self.log_path is not None:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            self._log = self.log_path.open("w")
-        self.proc = subprocess.Popen(
-            self.cfg.argv(),
-            stdout=self._log or subprocess.DEVNULL,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
+        with self._lock:
+            if self.proc is not None and self.proc.poll() is None:
+                raise RuntimeError("llama-server is already running")
+            self._stopping = False
+            if self.log_path is not None:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                self._log = self.log_path.open("w")
+            self.proc = subprocess.Popen(
+                self.cfg.argv(),
+                stdout=self._log or subprocess.DEVNULL,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            proc = self.proc
+            _running.add(self)
         deadline = time.monotonic() + timeout
         with httpx.Client(timeout=2.0) as client:
             while time.monotonic() < deadline:
-                if self.proc.poll() is not None:
+                if self._stopping:
+                    raise RuntimeError("llama-server was stopped while it was starting")
+                if proc.poll() is not None:
+                    self.stop()
                     raise RuntimeError(f"llama-server exited early; see {self.log_path}")
                 try:
                     if client.get(f"{self.cfg.base_url}/health").status_code == 200:
@@ -123,16 +145,20 @@ class LlamaServer:
         raise TimeoutError(f"llama-server was not ready after {timeout}s")
 
     def stop(self) -> None:
-        if self.proc is not None and self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=10)
-        if self._log is not None:
-            self._log.close()
+        with self._lock:
+            self._stopping = True
+            proc, log = self.proc, self._log
             self._log = None
+            _running.discard(self)
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10)
+            if log is not None:
+                log.close()
 
     def props(self) -> dict:
         with httpx.Client(timeout=10.0) as client:
@@ -142,6 +168,27 @@ class LlamaServer:
         if self.proc is None or self.proc.poll() is not None:
             return 0
         return psutil.Process(self.proc.pid).memory_info().rss
+
+
+_running: set[LlamaServer] = set()
+
+
+def _reap() -> None:
+    """Stop whatever is still running when the interpreter exits.
+
+    A server that outlives the process that started it holds the model in
+    memory on a machine where memory is the scarce thing. Every block that owns
+    a server stops it itself; this is the net under them, for a caller that
+    starts one and never stops it.
+    """
+    for server in list(_running):
+        try:
+            server.stop()
+        except Exception:  # noqa: BLE001 - a reaper must not raise on the way out
+            pass
+
+
+atexit.register(_reap)
 
 
 def server_for(model_path: Path, slots: int, threads: int, ctx_per_slot: int,

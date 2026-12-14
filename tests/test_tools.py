@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from istari.tools.repo import repo_tools
+from istari.tools.repo import repo_tools, result_budget_bytes
 
 
-def _tools(root: Path) -> dict:
-    return {tool.name: tool for tool in repo_tools(root)}
+def _tools(root: Path, *, budget: int | None = None) -> dict:
+    tools = repo_tools(root) if budget is None else repo_tools(root, result_budget=budget)
+    return {tool.name: tool for tool in tools}
 
 
 async def test_tools_read_inside_the_root(tmp_path: Path) -> None:
@@ -64,6 +65,9 @@ async def test_search_skips_ignored_directories(tmp_path: Path) -> None:
     assert [match["path"] for match in found["matches"]] == ["keep.py"]
 
 
+# ---------- a read is a page of a file, not the file ----------
+
+
 async def test_read_file_reports_truncation(tmp_path: Path) -> None:
     (tmp_path / "big.txt").write_text("x" * 100, encoding="utf-8")
 
@@ -71,4 +75,114 @@ async def test_read_file_reports_truncation(tmp_path: Path) -> None:
         {"path": "big.txt", "max_bytes": 10}))
 
     assert out["truncated"] is True
-    assert out["size_bytes"] == 10
+    assert out["size_bytes"] == 100, "the size is the file's, so a reader knows how much is left"
+    assert (out["offset"], out["next_offset"]) == (0, 10)
+    assert len(out["content"]) == 10
+
+
+async def test_a_read_continues_from_where_the_last_one_stopped(tmp_path: Path) -> None:
+    (tmp_path / "big.txt").write_text("abcdefghij" * 10, encoding="utf-8")
+    read = _tools(tmp_path)["read_file"]
+
+    first = json.loads(await read.ainvoke({"path": "big.txt", "max_bytes": 40}))
+    second = json.loads(await read.ainvoke(
+        {"path": "big.txt", "max_bytes": 40, "offset": first["next_offset"]}))
+    last = json.loads(await read.ainvoke(
+        {"path": "big.txt", "max_bytes": 40, "offset": second["next_offset"]}))
+
+    assert first["content"] + second["content"] + last["content"] == "abcdefghij" * 10
+    assert last["truncated"] is False and last["next_offset"] == 100
+
+
+async def test_a_chunk_never_splits_a_character(tmp_path: Path) -> None:
+    text = "héllo wörld — ünïcode ✓ 😀\n" * 12
+    (tmp_path / "u.txt").write_text(text, encoding="utf-8")
+    read = _tools(tmp_path)["read_file"]
+
+    chunks: list[str] = []
+    offset = 0
+    for _ in range(500):
+        out = json.loads(await read.ainvoke({"path": "u.txt", "max_bytes": 7, "offset": offset}))
+        chunks.append(out["content"])
+        if not out["truncated"]:
+            break
+        offset = out["next_offset"]
+
+    assert "".join(chunks) == text, "seven bytes at a time, and not one character was broken"
+
+
+async def test_bytes_this_run_already_has_are_not_sent_again(tmp_path: Path) -> None:
+    (tmp_path / "small.txt").write_text("x" * 100, encoding="utf-8")
+    read = _tools(tmp_path)["read_file"]
+    first = json.loads(await read.ainvoke({"path": "small.txt"}))
+
+    again = json.loads(await read.ainvoke({"path": "small.txt"}))
+
+    assert first["content"] == "x" * 100
+    assert again["ok"] is True and again["already_read"] is True
+    assert again["next_offset"] == 100, "there is nothing left to read"
+    assert "content" not in again
+
+
+async def test_a_read_from_an_offset_returns_what_was_not_read_before(tmp_path: Path) -> None:
+    (tmp_path / "big.txt").write_text("x" * 100, encoding="utf-8")
+    read = _tools(tmp_path)["read_file"]
+    await read.ainvoke({"path": "big.txt", "max_bytes": 10})
+
+    rest = json.loads(await read.ainvoke({"path": "big.txt", "max_bytes": 10, "offset": 10}))
+
+    assert (rest["offset"], rest["next_offset"]) == (10, 20)
+    assert rest["content"] == "x" * 10
+
+
+# ---------- one result may take a sixth of a slot, and no more ----------
+
+
+def test_a_result_may_take_a_sixth_of_a_slot() -> None:
+    assert result_budget_bytes(8192) == int(8192 * (1 / 6) * 3.5) == 4778
+
+
+async def test_no_result_is_larger_than_the_budget_it_was_given(tmp_path: Path) -> None:
+    (tmp_path / "big.txt").write_text("x" * 5000, encoding="utf-8")
+    for index in range(40):
+        (tmp_path / f"f{index:02}.py").write_text("VALUE\n", encoding="utf-8")
+
+    tools = _tools(tmp_path, budget=640)
+    read = json.loads(await tools["read_file"].ainvoke({"path": "big.txt", "max_bytes": 5000}))
+    listing = json.loads(await tools["list_dir"].ainvoke({"path": "."}))
+    found = json.loads(await tools["search"].ainvoke({"pattern": "VALUE"}))
+
+    assert len(read["content"]) == 640, "the slot's budget wins over what the model asked for"
+    assert read["truncated"] is True
+    assert (listing["total_entries"], listing["truncated"]) == (41, True)
+    assert len(listing["entries"]) == 10
+    assert len(found["matches"]) == 5 and found["truncated"] is True
+
+
+# ---------- a symlink out of the repository is not this repository ----------
+
+
+async def test_search_does_not_read_through_a_symlink_out_of_the_root(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text("TOKEN = 1\n", encoding="utf-8")
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "keep.py").write_text("TOKEN = 1\n", encoding="utf-8")
+    (root / "alias.py").symlink_to(outside / "secret.py")
+    (root / "linked").symlink_to(outside)
+
+    found = json.loads(await _tools(root)["search"].ainvoke({"pattern": "TOKEN"}))
+
+    assert [match["path"] for match in found["matches"]] == ["keep.py"]
+
+
+async def test_search_reports_a_file_under_its_real_path_once(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "alias.py").symlink_to(tmp_path / "pkg" / "mod.py")
+
+    found = json.loads(await _tools(tmp_path)["search"].ainvoke({"pattern": "VALUE"}))
+
+    assert [match["path"] for match in found["matches"]] == ["pkg/mod.py"], \
+        "one file is one set of matches, however many names it has here"

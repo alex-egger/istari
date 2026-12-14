@@ -24,15 +24,24 @@ from istari.cli import (
     add_capture_args,
     add_model_args,
     add_serving_args,
+    add_stream_args,
     exit_code,
+    model_config,
     print_verdict,
+    token_printer,
 )
 from istari.envfile import load as load_env_file
 from istari.harness import RunResult, open_harness
-from istari.results import append_record, read_records, results_path, trajectories_dir
+from istari.results import (
+    append_record,
+    read_records,
+    results_path,
+    safe_name,
+    trajectories_dir,
+)
 from istari.tools import edit_tools, repo_tools
 
-from .provider import ProviderConfig, resolve_config
+from .provider import ProviderConfig
 from .record import RunRecord
 from .trace import print_step
 
@@ -59,6 +68,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     add_serving_args(p,
                      ctx_help="a ~3k prompt plus a ReAct scratchpad does not fit in 4096")
     add_capture_args(p)
+    add_stream_args(p)
     p.set_defaults(func=cmd_ask)
 
     p = sub.add_parser("chat", help="ask repeatedly against one running server")
@@ -67,6 +77,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     add_serving_args(p,
                      ctx_help="a ~3k prompt plus a ReAct scratchpad does not fit in 4096")
     add_capture_args(p)
+    add_stream_args(p)
     p.set_defaults(func=cmd_chat)
 
     p = sub.add_parser("tools", help="list the tools an agent is given for a root")
@@ -82,12 +93,17 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _report(task: str, config: ProviderConfig, root: Path, result: RunResult) -> None:
-    """The verdict line, the artifact, and the record every run leaves behind."""
+def _report(task: str, config: ProviderConfig, root: Path, result: RunResult, *,
+            answer: bool = True) -> None:
+    """The verdict line, the artifact, and the record every run leaves behind.
+
+    answer is left out by a caller that was shown the artifact as the model
+    wrote it: printing it whole a second time would only be noise.
+    """
     print_verdict(result.run, result.verdict)
     if result.trajectory is not None:
         print(f"trajectory: {result.trajectory}")
-    if result.run.artifact is not None:
+    if answer and result.run.artifact is not None:
         print(f"\n{result.run.artifact.model_dump_json(indent=2)}")
     append_record(
         results_path(f"agent-{config.provider}-{config.model}.jsonl"),
@@ -102,28 +118,36 @@ def _harness_kwargs(args: argparse.Namespace, root: Path) -> dict:
     return {"base_url": args.base_url, "root": root, "steps": args.steps,
             "slots": args.slots, "threads": args.threads,
             "ctx_per_slot": args.ctx_per_slot, "timeout_s": args.timeout,
-            "max_retries": args.retries, "trajectories": trajectories_dir(args.trajectory)}
+            "max_retries": args.retries, "max_tokens": args.max_tokens,
+            "temperature": args.temperature,
+            "trajectories": trajectories_dir(args.trajectory)}
 
 
 async def cmd_ask(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
-    config = resolve_config(args.provider, args.model, args.base_url)
+    config = model_config(args)
+    if config is None:
+        return 2
     print(f"provider={config.provider} model={config.model} root={root}", flush=True)
 
     async with open_harness(config, **_harness_kwargs(args, root)) as harness:
-        result = await harness.ask(args.task, on_step=print_step)
+        with token_printer(args) as on_token:
+            result = await harness.ask(args.task, on_step=print_step, on_token=on_token)
 
-    _report(args.task, config, root, result)
+    _report(args.task, config, root, result, answer=not args.stream)
     return exit_code(result.run, result.verdict)
 
 
 async def cmd_chat(args: argparse.Namespace) -> int:
     """One server, many questions: the server start is the expensive part."""
     root = Path(args.root).resolve()
-    config = resolve_config(args.provider, args.model, args.base_url)
+    config = model_config(args)
+    if config is None:
+        return 2
     print(f"provider={config.provider} model={config.model} root={root}", flush=True)
     print("one question per line; /quit or ctrl-d to leave", flush=True)
 
+    codes: list[int] = []
     async with open_harness(config, **_harness_kwargs(args, root)) as harness:
         while True:
             try:
@@ -136,9 +160,11 @@ async def cmd_chat(args: argparse.Namespace) -> int:
                 continue
             if task in {"/quit", "/exit"}:
                 break
-            result = await harness.ask(task, on_step=print_step)
-            _report(task, config, root, result)
-    return 0
+            with token_printer(args) as on_token:
+                result = await harness.ask(task, on_step=print_step, on_token=on_token)
+            _report(task, config, root, result, answer=not args.stream)
+            codes.append(exit_code(result.run, result.verdict))
+    return max(codes, default=0)  # a session ends on the worst answer it gave
 
 
 async def cmd_tools(args: argparse.Namespace) -> int:
@@ -161,10 +187,11 @@ def _record_file(provider: str | None, model: str | None) -> Path | None:
     if not directory.is_dir():
         return None
     if provider and model:
-        path = directory / f"agent-{provider}-{model}.jsonl"
+        path = directory / safe_name(f"agent-{provider}-{model}.jsonl")
         return path if path.is_file() else None
-    candidates = [p for p in directory.glob(f"agent-{provider or '*'}-{model or '*'}.jsonl")
-                  if p.is_file()]
+    # A model id is sanitised and a wildcard is not: safe_name would replace the '*'.
+    wanted = f"agent-{provider or '*'}-{safe_name(model) if model else '*'}.jsonl"
+    candidates = [p for p in directory.glob(wanted) if p.is_file()]
     return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else None
 
 
@@ -173,7 +200,11 @@ async def cmd_show(args: argparse.Namespace) -> int:
     if path is None:
         print(f"no agent records in {results_dir()}", file=sys.stderr)
         return 2
-    records = read_records(path, RunRecord)
+    try:
+        records = read_records(path, RunRecord)
+    except (OSError, ValueError) as exc:
+        print(f"cannot read {path}: {exc}", file=sys.stderr)
+        return 2
     print(f"{path.name}: {len(records)} record(s)")
     for record in records[-max(1, args.last):]:
         if args.json:

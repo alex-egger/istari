@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from gitfixture import init_repo, run_git
 
 from istari.agent.validate import Finding, Verdict
-from istari.swarm import MergeQueue, WorktreePool, commit_paths
+from istari.swarm import GitError, MergeQueue, WorktreePool, commit_paths
+from istari.swarm.git import index_drift
 
 
 def _verdict(passed: bool) -> Verdict:
@@ -25,6 +27,15 @@ async def _agent_branch(repo: Path, agent: str, content: str,
     await commit_paths(worktree.path, [filename], f"istari: {agent}")
     await pool.release(worktree)
     return branch
+
+
+def test_index_drift_reports_every_path_whose_entry_differs() -> None:
+    """The index entry is mode, blob and stage: the content, not a timestamp."""
+    same = {"a.py": "100644 1111111 0"}
+    assert index_drift(same, dict(same)) == []
+    assert index_drift(same, {"a.py": "100644 2222222 0", "b.py": "100644 3333333 0"}) == [
+        "a.py", "b.py"]
+    assert index_drift(same, {}) == ["a.py"], "a path that went away is a difference too"
 
 
 async def test_a_commit_carries_only_the_paths_it_was_given(tmp_path: Path) -> None:
@@ -124,9 +135,6 @@ async def test_drain_refuses_to_reuse_an_integration_branch(tmp_path: Path) -> N
     await queue.drain()
 
     await queue.submit(branch, _verdict(True))
-    try:
+
+    with pytest.raises(GitError, match="already exists"):
         await queue.drain()
-    except Exception as exc:  # noqa: BLE001 - the type is asserted by the message
-        assert "already exists" in str(exc)
-    else:
-        raise AssertionError("a second drain must not merge into a used integration branch")

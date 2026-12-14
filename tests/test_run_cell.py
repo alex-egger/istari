@@ -14,11 +14,13 @@ from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
-from fake_llama import FakeLlama
+from fake_llama import FakeLlama, sse
 
-from istari.bench import cell, toolcall, topology
+from istari.bench import cell, provenance, toolcall, topology
 from istari.bench import cli as cli_mod
+from istari.bench import client as client_mod
 from istari.bench import corpus as corpus_mod
 from istari.bench import fetch as fetch_mod
 from istari.bench import server as server_mod
@@ -137,6 +139,115 @@ def test_missing_usage_block_silently_zeroes_every_rate():
     assert out["requests"] == 4
     assert out["output_tok_s"] == 0.0
     assert out["decode_tok_s_p50"] == 0.0
+    # ...and the cell says why the rate is zero, so the report can too.
+    assert out["usage_missing"] == 4
+
+
+# ---------- a measurement is never lost ----------
+
+def test_a_failed_request_stops_the_samplers_and_still_raises():
+    # Regression: the stop event was set only on the success path, so one
+    # failed request left the RSS sampler and the thermal watcher sampling for
+    # the rest of the process and aborted every cell after it.
+    server = FakeLlama(slots=1, fail_status=500)
+    leaked: list[asyncio.Task] = []
+
+    async def body():
+        with pytest.raises(httpx.HTTPError):
+            await cell.run_cell(server, MODEL, corpus(1), 1, repeats=1, warmup=0)
+        # Checked before asyncio.run cancels whatever the cell left behind.
+        leaked.extend(t for t in asyncio.all_tasks() if t is not asyncio.current_task())
+
+    with server:
+        asyncio.run(body())
+    assert leaked == [], "the cell must reap what it started"
+
+
+def test_a_request_that_fails_once_is_retried_and_counted():
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(500, content=b"busy")
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              content=stream_body())
+
+    calls: list[str] = []
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await client_mod.one_request(
+                client, "http://x/v1/chat/completions", MODEL, {"max_tokens": 2},
+                asyncio.Semaphore(1))
+
+    sample = asyncio.run(run())
+    assert len(calls) == 2, "one transport or HTTP error is retried once"
+    assert sample.retries == 1
+    assert sample.output_tokens == 2
+
+
+def test_a_retried_request_is_counted_in_the_cell():
+    # The retry happens inside the measured window, so the cell records that it
+    # did: a cell that stumbled must not read as a slow model.
+    server = FakeLlama(slots=1)
+    server.fail_status = 500
+    record = server.record
+    seen: list[dict] = []
+
+    def record_and_heal(payload: dict) -> None:
+        record(payload)
+        seen.append(payload)
+        if len(seen) > 1:
+            server.fail_status = 0
+
+    server.record = record_and_heal  # type: ignore[method-assign]
+    out = measure(server, concurrency=1, n=1)
+    assert out["requests"] == 1
+    assert out["retries"] == 1
+    assert out["output_tok_s"] > 0
+
+
+# ---------- provenance ----------
+
+def test_every_cell_records_its_provenance():
+    out = measure(FakeLlama(slots=1))
+    # Appended after the keys the existing rows already carry, so old and new
+    # cells stay comparable.
+    assert list(out)[-len(provenance.PROVENANCE_KEYS):] == list(provenance.PROVENANCE_KEYS)
+    assert out["kv_quant"] == "f16"
+    assert out["flash_attn"] is None
+    assert (out["warmup"], out["repeats"], out["seed"]) == (0, 1, 0)
+    assert out["weight_sha256"] is None or len(out["weight_sha256"]) == 64
+    assert isinstance(out["hardware"], str) and out["hardware"]
+
+
+def test_weight_sha256_comes_from_the_manifest_not_from_hashing(monkeypatch):
+    monkeypatch.setattr(provenance.fetch, "load_manifest",
+                        lambda root=None: {"m": {"sha256": "a" * 64}})
+    assert provenance.weight_sha256("m") == "a" * 64
+    assert provenance.weight_sha256("not-fetched") is None
+
+
+def test_a_topology_row_carries_the_provenance_of_its_instances():
+    servers = [FakeLlama(slots=2) for _ in range(2)]
+    with ExitStack() as stack:
+        for server in servers:
+            stack.enter_context(server)
+        row = asyncio.run(topology.run_topology(servers, MODEL, corpus(1), 2,
+                                                 repeats=1, warmup=0))
+    for key in provenance.PROVENANCE_KEYS:
+        assert key in row
+    assert (row["kv_quant"], row["seed"], row["usage_missing"]) == ("f16", 0, 0)
+    assert row["hardware"] == provenance.hardware_fingerprint()
+
+
+def stream_body() -> bytes:
+    """A minimal scored stream: two content deltas, usage, then [DONE]."""
+    return b"".join([
+        sse({"choices": [{"delta": {"content": "x"}}]}),
+        sse({"choices": [{"delta": {"content": "y"}}]}),
+        sse({"choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 2}}),
+        b"data: [DONE]\n\n",
+    ])
 
 
 # ---------- what gets sent ----------
@@ -152,6 +263,8 @@ def test_request_payload_carries_the_agent_contract():
     assert sent["response_format"]["type"] == "json_schema"
     assert sent["chat_template_kwargs"] == {"enable_thinking": False}
     assert sent["max_tokens"] == TOKENS
+    # Greedy sampling is already deterministic; the seed documents it.
+    assert sent["seed"] == 0
 
 
 def test_cell_records_the_config_it_measured():

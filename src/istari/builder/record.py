@@ -1,13 +1,15 @@
 """What a build leaves in bench-results.
 
-The worktree path is deliberately absent: it is absolute, and a record that gets
-committed should not carry this machine's home directory. The branch and the
-merge outcome are what a build can be followed up on.
+The branch and the merge outcome are what a build can be followed up on. The
+worktree is named relative to the repository root, and only for a run that kept
+it: a released worktree leaves nothing to point at, and an absolute path in a
+record that is read - or committed - elsewhere is a record of this machine
+rather than of the change.
 """
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from istari.agent.schema import StepRecord, StopReason
 from istari.agent.validate import Verdict
@@ -33,3 +35,9 @@ class BuildRecord(BaseModel):
     verdict: Verdict
     merge: MergeOutcome | None
     at: float
+    kept_at: str | None = Field(
+        default=None,
+        description="The worktree, relative to the repository root, when the run kept it.")
+    detail: str | None = Field(
+        default=None,
+        description="One line on what broke, when a commit or an integration failed.")

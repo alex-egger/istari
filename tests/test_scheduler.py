@@ -8,15 +8,22 @@ scheduler, so the two are known to fit together.
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
+from typing import Any
 
 import pytest
-from fake_chat import ScriptedChatModel, artifact_call
-from langchain_core.messages import AIMessage
+from fake_chat import ScriptedChatModel, artifact_call, tool_call
+from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from istari.agent.react import run_agent
+from istari.agent.schema import Artifact
 from istari.agent.validate import validate_artifact
 from istari.swarm import Journal, Outcome, Scheduler, Task, TaskResult, estimate_tokens
+from istari.swarm.scheduler import DEFAULT_OVERHEAD_TOKENS, DEFAULT_SCHEMA_TOKENS
+from istari.tokens import DEFAULT_MAX_TOKENS
+from istari.tools.repo import repo_tools
 
 
 def _task(index: int, root: Path, prompt: str = "what is this?") -> Task:
@@ -36,10 +43,23 @@ def test_the_estimate_is_conservative_and_monotonic() -> None:
     assert estimate_tokens("x" * 100) > estimate_tokens("x" * 50)
 
 
-def test_required_tokens_adds_the_charter_and_the_scratchpad() -> None:
-    scheduler = Scheduler(charter="x" * 35, scratchpad_tokens=100)
+def test_required_tokens_adds_the_charter_the_prompt_the_overhead_and_the_scratchpad() -> None:
+    scheduler = Scheduler(charter="x" * 35, scratchpad_tokens=100, overhead_tokens=50)
 
-    assert scheduler.required_tokens("y" * 35) == 10 + 10 + 100
+    assert scheduler.required_tokens("y" * 35) == 10 + 10 + 50 + 100
+
+
+def test_the_overhead_is_the_schemas_and_what_one_call_may_produce() -> None:
+    assert DEFAULT_OVERHEAD_TOKENS == DEFAULT_SCHEMA_TOKENS + DEFAULT_MAX_TOKENS
+    assert Scheduler().overhead_tokens == DEFAULT_OVERHEAD_TOKENS
+
+
+def test_the_schema_allowance_is_what_the_real_schemas_cost() -> None:
+    schemas = [convert_to_openai_tool(tool) for tool in repo_tools(Path("."))]
+    schemas.append(convert_to_openai_tool(Artifact))
+    measured = estimate_tokens(json.dumps(schemas, ensure_ascii=False, separators=(",", ":")))
+
+    assert abs(measured - DEFAULT_SCHEMA_TOKENS) <= DEFAULT_SCHEMA_TOKENS / 10, measured
 
 
 async def test_a_prompt_that_cannot_fit_a_slot_is_refused_up_front(tmp_path: Path) -> None:
@@ -192,11 +212,27 @@ async def test_a_scheduler_without_a_journal_writes_nothing(tmp_path: Path) -> N
 # ---------- the real loop, through the scheduler ----------
 
 
+class Investigator(ScriptedChatModel):
+    """Reads the file, then reports, by what it was shown rather than by a script index.
+
+    Four tasks share one model here, so their calls interleave; a model that
+    replayed a script would hand a task its report before it had read anything.
+    """
+
+    def _next(self, messages: list[BaseMessage], **kwargs: Any) -> AIMessage:
+        self.calls.append(list(messages))
+        self.bound.append([str(getattr(tool, "name", tool)) for tool in kwargs.get("tools") or []])
+        if any(getattr(message, "type", "") == "tool" for message in messages):
+            return AIMessage(content="", tool_calls=[artifact_call(
+                {"summary": "The file says 42.", "files_touched": ["notes.md"],
+                 "risks": [], "confidence": 0.9})])
+        return AIMessage(content="", tool_calls=[
+            tool_call("read_file", {"path": "notes.md"}, "r1")])
+
+
 async def test_agents_share_one_model_and_stay_inside_the_slot_bound(tmp_path: Path) -> None:
     (tmp_path / "notes.md").write_text("the answer is 42\n", encoding="utf-8")
-    model = ScriptedChatModel(script=[AIMessage(content="", tool_calls=[artifact_call(
-        {"summary": "The file says 42.", "files_touched": ["notes.md"],
-         "risks": [], "confidence": 0.9})])])
+    model = Investigator()
     scheduler = Scheduler(slots=2)
     for index in range(4):
         await scheduler.submit(_task(index, tmp_path, prompt="what does notes.md say?"))
@@ -209,7 +245,7 @@ async def test_agents_share_one_model_and_stay_inside_the_slot_bound(tmp_path: P
         peak = max(peak, in_flight)
         run = await run_agent(model, task.prompt, Path(task.root), max_steps=2)
         in_flight -= 1
-        verdict = validate_artifact(run.artifact, Path(task.root))
+        verdict = validate_artifact(run.artifact, Path(task.root), steps=run.steps)
         return Outcome(state="answered" if verdict.passed else "failed",
                        detail="verdict PASS" if verdict.passed else "verdict FAIL")
 

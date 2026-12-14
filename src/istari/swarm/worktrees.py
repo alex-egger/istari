@@ -36,7 +36,13 @@ class WorktreePool:
         self.base = Path(base).resolve() if base is not None else self.repo / ".worktrees"
 
     async def acquire(self, agent: str, branch: str, *, base_ref: str = "HEAD") -> Worktree:
-        """Add a worktree for one agent, on a new branch.
+        """Add a worktree for one agent, on a new branch cut from base_ref.
+
+        HEAD is the default because an agent in a swarm works on the checkout it
+        was started from. A caller that will integrate the branch somewhere
+        specific passes that commit instead: a branch cut from HEAD and merged
+        into another branch is judged against one tree and integrated onto
+        another, and the difference is exactly where a wrong merge hides.
 
         Refuses a branch that already exists rather than sharing it, and refuses
         a path that is already there rather than adopting somebody else's

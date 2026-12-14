@@ -5,9 +5,18 @@ fails the gate is unusable however fast it is. A model that is fast but needs
 23 GB cannot run beside anything else. A model that is fast and small but
 measured on a throttled cell was measured on a machine that was not itself.
 
-Cells are deduplicated to the newest row per (model, slots, concurrency), so a
-results directory holding several generations of the same sweep still ranks
-from the latest measurement rather than from whichever file sorts first.
+Cells are deduplicated to the newest row per measured configuration - model,
+topology, slots and concurrency - so a results directory holding several
+generations of the same sweep still ranks from the latest measurement rather
+than from whichever file sorts first, while the four topologies of one `scale`
+run stay four measurements. A topology row ranks with its slots and concurrency
+summed over its instances and its memory summed the same way; reading the plain
+cell keys off it gave a rate per GB of zero.
+
+A row is ranked by a *usable* cell: one that produced content on a machine the
+telemetry did not flag as throttled. The faster cell that was passed over is
+noted, not ranked - recommending a model on a throttled or reasoning-only cell
+is how a slow measurement becomes a fast claim.
 """
 
 from __future__ import annotations
@@ -37,6 +46,21 @@ class Row:
     tok_s_per_gb: float
     produces_content: bool = True
     notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Shape:
+    """What a cell ranks with: the configuration it measured, in one shape.
+
+    A bench cell records the server's own slots and concurrency; a topology row
+    records instances and slots per instance and has neither key. Normalising
+    both here is what lets one ranking read a rate per GB from a `scale` row.
+    """
+
+    slots: int
+    concurrency: int
+    rss_gb: float
+    note: str | None = None
 
 
 CELL_MARKERS: Final[frozenset[str]] = frozenset(
@@ -91,35 +115,169 @@ def load_cells(results: Path) -> list[dict]:
     return cells
 
 
+def _identity(cell: dict) -> tuple:
+    """What makes two cells the same measurement.
+
+    A topology row carries no `slots` and no `concurrency` - it has instances
+    and slots per instance - so keying on those two alone collapsed 1x4, 2x2,
+    4x1 and 2x2@12 into one row and silently dropped three measurements.
+    """
+    return (
+        cell.get("model"),
+        cell.get("topology"),
+        cell.get("instances"),
+        cell.get("slots"),
+        cell.get("concurrency"),
+        cell.get("total_concurrency"),
+    )
+
+
 def dedupe_newest(cells: list[dict]) -> list[dict]:
-    """One row per (model, slots, concurrency): the most recent."""
+    """One row per measured configuration: the most recent.
+
+    The configuration is the model plus the topology, slots and concurrency it
+    ran at (see _identity), not the model plus two keys only bench cells happen
+    to carry.
+    """
     newest: dict[tuple, dict] = {}
     for cell in cells:
-        key = (cell.get("model"), cell.get("slots"), cell.get("concurrency"))
+        key = _identity(cell)
         current = newest.get(key)
         if current is None or cell.get("at", 0) >= current.get("at", 0):
             newest[key] = cell
     return list(newest.values())
 
 
-def load_verdicts(results: Path) -> dict[str, dict]:
-    """Newest gate result per model.
+def _verdict_slots(path: Path, data: dict) -> int:
+    """The slot count a verdict was recorded at: the document, else the name.
+
+    cmd_verify writes `slots` into the result; the filename fallback keeps the
+    files written before it did readable.
+    """
+    recorded = data.get("slots")
+    if isinstance(recorded, int):
+        return recorded
+    _, _, tail = path.stem.rpartition("-np")
+    try:
+        return int(tail)
+    except ValueError:
+        return 0
+
+
+def load_verdicts(results: Path) -> dict[str, dict[int, dict]]:
+    """Newest gate result per model *and slot count*.
 
     Only the -np tagged files are read. The untagged verify-<model>.json files
     predate config-scoped verdicts and would otherwise be indistinguishable
-    from current ones.
+    from current ones. A verdict belongs to the configuration that produced it:
+    the 21 GB MoE passed under one server config and scored 0/3 under another,
+    so one verdict per model would hide exactly the case the gate exists for.
     """
-    out: dict[str, dict] = {}
+    out: dict[str, dict[int, dict]] = {}
     for path in results.glob("verify-*-np*.json"):
         data = json.loads(path.read_text())
-        key = data["model"]
-        if key not in out or data.get("at", 0) > out[key].get("at", 0):
-            out[key] = data
+        model = data["model"]
+        slots = _verdict_slots(path, data)
+        by_slots = out.setdefault(model, {})
+        current = by_slots.get(slots)
+        if current is None or data.get("at", 0) > current.get("at", 0):
+            by_slots[slots] = data
     return out
 
 
+def verdict_for(verdicts: dict[str, dict[int, dict]], model: str,
+                slots: int) -> tuple[str, str | None]:
+    """The gate verdict for this model at this slot count, and what exists instead.
+
+    A cell measured at np4 is not covered by a verdict recorded at np1, and
+    saying so is the point: the row is `unknown` and the note names the
+    configurations that do have a result.
+    """
+    by_slots = verdicts.get(model)
+    if not by_slots:
+        return "unknown", None
+    if slots in by_slots:
+        return by_slots[slots].get("verdict", "unknown"), None
+    if slots == 0:
+        # No throughput cells at all, so there is no configuration to match;
+        # the newest verdict is the best the ranking can say about the model.
+        newest = max(by_slots.values(), key=lambda v: v.get("at", 0))
+        return newest.get("verdict", "unknown"), None
+    existing = ", ".join(f"np{n}" for n in sorted(by_slots))
+    return "unknown", f"gate result exists for {existing}, not np{slots}"
+
+
+def cell_shape(cell: dict) -> Shape:
+    """Slots, concurrency and RSS for any cell shape, with a note for a topology.
+
+    `run_topology` writes products over its instances; `run_cell` writes the
+    server's own numbers. Reading `slots`/`concurrency`/`server_rss_gb` off a
+    topology row gave 0 slots, 0 concurrency and 0 GB, so its rate per GB was
+    zero and its position in the table was a fiction.
+    """
+    if "instances" in cell or "total_concurrency" in cell:
+        instances = int(cell.get("instances") or 1)
+        per_instance = int(cell.get("slots_per_instance") or 0)
+        concurrency = int(cell.get("total_concurrency") or 0)
+        shape = (f"{instances} instance{'s' if instances != 1 else ''} "
+                 f"x {per_instance} slot{'s' if per_instance != 1 else ''}")
+        topology = cell.get("topology")
+        label = f"{shape} at total concurrency {concurrency}"
+        note = f"{label} ({topology})" if topology else label
+        return Shape(per_instance * instances, concurrency,
+                     float(cell.get("rss_total_gb") or 0.0), note)
+    return Shape(int(cell.get("slots") or 0), int(cell.get("concurrency") or 0),
+                 float(cell.get("server_rss_gb") or 0.0))
+
+
+def _throttled(cell: dict) -> bool:
+    """True when this measurement ran on a machine that was not itself.
+
+    A topology row keeps its instances' telemetry in `cells` and has none of
+    its own; looking only at the row would rank a throttled multi-instance run
+    as a clean one.
+    """
+    telemetry = cell.get("telemetry")
+    if isinstance(telemetry, dict) and "throttled" in telemetry:
+        return bool(telemetry["throttled"])
+    children = cell.get("cells")
+    return any(_throttled(child) for child in children if isinstance(child, dict)) \
+        if isinstance(children, list) else False
+
+
+def is_usable(cell: dict) -> bool:
+    """A cell that measured the workload on a machine that was itself."""
+    return not _throttled(cell) and int(cell.get("content_requests", 1) or 0) > 0
+
+
+def _why_not(cell: dict) -> str:
+    reasons: list[str] = []
+    if _throttled(cell):
+        reasons.append("telemetry flagged it throttled")
+    if not int(cell.get("content_requests", 1) or 0):
+        reasons.append("it produced no content")
+    return " and ".join(reasons) or "it is not a usable measurement"
+
+
+def pick_cell(cells: list[dict]) -> tuple[dict | None, dict | None]:
+    """The cell a model is ranked by, and the faster one that was passed over.
+
+    `best_cell` maximised output_tok_s with no filter, so a throttled cell or a
+    model that reasoned and never emitted content became the headline number -
+    and `recommend` could then exclude a model whose usable cell was slower.
+    The peak is still returned so the row can say what it skipped and why.
+    """
+    if not cells:
+        return None, None
+    peak = max(cells, key=lambda c: float(c.get("output_tok_s", 0.0)))
+    usable = [c for c in cells if is_usable(c)]
+    best = max(usable, key=lambda c: float(c.get("output_tok_s", 0.0))) if usable else peak
+    return best, (peak if peak is not best else None)
+
+
 def best_cell(cells: list[dict]) -> dict | None:
-    return max(cells, key=lambda c: c.get("output_tok_s", 0.0), default=None)
+    """The cell a model ranks by: the fastest usable one, else the fastest."""
+    return pick_cell(cells)[0]
 
 
 def rank(results: Path, hw: fit_mod.Hardware | None = None,
@@ -133,13 +291,23 @@ def rank(results: Path, hw: fit_mod.Hardware | None = None,
     rows: list[Row] = []
     for model in sorted(set(by_model) | set(verdicts)):
         model_cells = by_model.get(model, [])
-        best = best_cell(model_cells)
+        best, skipped = pick_cell(model_cells)
+        shape = cell_shape(best) if best is not None else Shape(0, 0, 0.0)
         notes: list[str] = []
-        throttled = [c for c in model_cells if c.get("telemetry", {}).get("throttled")]
+        throttled = [c for c in model_cells if _throttled(c)]
         if throttled:
             notes.append(f"{len(throttled)}/{len(model_cells)} cells flagged throttled")
         if best is None:
             notes.append("no throughput cells")
+        if shape.note:
+            notes.append(shape.note)
+        if skipped is not None:
+            notes.append(f"peak {float(skipped.get('output_tok_s', 0.0)):.1f} out tok/s "
+                         f"was skipped: {_why_not(skipped)}")
+
+        verdict, mismatch = verdict_for(verdicts, model, shape.slots)
+        if mismatch:
+            notes.append(mismatch)
 
         plan = None
         path = (paths or {}).get(model)
@@ -149,7 +317,7 @@ def rank(results: Path, hw: fit_mod.Hardware | None = None,
             except (ValueError, OSError) as exc:
                 notes.append(f"no memory estimate: {exc}")
 
-        rss = float(best.get("server_rss_gb", 0.0)) if best else 0.0
+        rss = shape.rss_gb
         out_tok_s = float(best.get("output_tok_s", 0.0)) if best else 0.0
         # Older cells predate these fields; assume content rather than
         # silently disqualifying a model on the strength of a missing key.
@@ -160,16 +328,24 @@ def rank(results: Path, hw: fit_mod.Hardware | None = None,
             truncated = best.get("truncated_requests")
             if truncated:
                 notes.append(f"{truncated}/{best['requests']} requests hit max_tokens")
+            # A server that omits usage reports no tokens at all, which reads as
+            # a zero rate rather than as a server that did not answer the
+            # question. Say so instead of letting the zero stand unexplained.
+            missing = int(best.get("usage_missing") or 0)
+            if missing:
+                notes.append(f"{missing}/{best.get('requests', 0)} samples had no usage "
+                             f"block: the server reported no tokens, so this rate is not "
+                             f"a measurement of the model")
 
         overhead = None
         if plan is not None and rss:
             overhead = round(rss - plan.weights_gb - plan.kv_gb, 2)
         rows.append(Row(
             model=model,
-            verdict=verdicts.get(model, {}).get("verdict", "unknown"),
+            verdict=verdict,
             out_tok_s=out_tok_s,
-            concurrency=int(best.get("concurrency", 0)) if best else 0,
-            slots=int(best.get("slots", 0)) if best else 0,
+            concurrency=shape.concurrency,
+            slots=shape.slots,
             ttft_p50_s=float(best.get("ttft_p50_s", 0.0)) if best else 0.0,
             req_per_min=float(best.get("completed_per_min", 0.0)) if best else 0.0,
             rss_measured_gb=rss,
@@ -207,7 +383,10 @@ def recommend(rows: list[Row]) -> list[str]:
         if row.verdict == "fail":
             lines.append(f"reject: {row.model} fails the tool-calling gate")
         elif row.verdict == "unknown":
-            lines.append(f"unverified: {row.model} has no current gate result")
+            # Both cases are unknown: no gate result at all, and a result for a
+            # different slot count. The row's notes name which.
+            lines.append(f"unverified: {row.model} has no gate result for its "
+                         f"measured configuration")
         elif row.verdict == "inconclusive":
             lines.append(f"inconclusive: {row.model} needs a re-run, not a decision")
     return lines

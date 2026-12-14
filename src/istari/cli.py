@@ -12,12 +12,22 @@ one front end and not another is how a CLI drifts.
 from __future__ import annotations
 
 import argparse
+import sys
+from contextlib import AbstractContextManager, nullcontext
 from typing import Protocol
 
-from istari.agent.provider import DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT_S, PROVIDERS
+from istari.agent.provider import (
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_TIMEOUT_S,
+    PROVIDERS,
+    ProviderConfig,
+    resolve_config,
+)
 from istari.agent.react import DEFAULT_MAX_STEPS
 from istari.agent.schema import StopReason
+from istari.agent.trace import StreamPrinter
 from istari.agent.validate import Verdict
+from istari.tokens import DEFAULT_MAX_TOKENS
 
 
 class Run(Protocol):
@@ -39,6 +49,25 @@ def add_model_args(parser: argparse.ArgumentParser, *,
                         help="seconds one model call may take before it is retried")
     parser.add_argument("--retries", type=int, default=DEFAULT_MAX_RETRIES,
                         help="retries inside one model call; worst case is (retries + 1) x timeout")
+    parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
+                        help="what one model call may produce; a file written whole needs more "
+                             "than the default, and a run holds this much of its slot back "
+                             "for its report")
+    parser.add_argument("--temperature", type=float, default=0.0,
+                        help="sampling temperature; 0 is what an evaluation wants")
+
+
+def model_config(args: argparse.Namespace) -> ProviderConfig | None:
+    """The endpoint these flags name, or None after saying why there is none.
+
+    A missing key or an unknown provider is a configuration error rather than a
+    crash: it is printed, and every front end returns 2 for it.
+    """
+    try:
+        return resolve_config(args.provider, args.model, args.base_url)
+    except ValueError as exc:
+        print(f"cannot reach a model: {exc}", file=sys.stderr)
+        return None
 
 
 def add_serving_args(parser: argparse.ArgumentParser, *, slots_help: str | None = None,
@@ -54,6 +83,19 @@ def add_capture_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--trajectory", action="store_true",
                         help="write each run's full trajectory under bench-results/trajectories "
                              "(or $ISTARI_TRAJECTORY_DIR); keeps untruncated tool results")
+
+
+def add_stream_args(parser: argparse.ArgumentParser) -> None:
+    """Whether to watch a run as it happens."""
+    parser.add_argument("--stream", action="store_true",
+                        help="show each model call while it happens: a clock while the model "
+                             "thinks, then what it produces as it arrives")
+
+
+def token_printer(args: argparse.Namespace, *,
+                  label: str = "") -> AbstractContextManager[StreamPrinter | None]:
+    """The token sink these flags ask for: a printer with --stream, nothing without it."""
+    return StreamPrinter(label=label) if args.stream else nullcontext(None)
 
 
 def print_verdict(run: Run, verdict: Verdict) -> None:

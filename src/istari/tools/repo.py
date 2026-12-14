@@ -3,7 +3,10 @@
 Each tool is created inside a factory that closes over the root, so the root is
 never a tool argument the model can influence. Every path is resolved and
 checked against that root before it is opened - a symlink or a '../' both
-defeat a naive prefix test, so the check runs on the resolved path.
+defeat a naive prefix test, so the check runs on the resolved path. A search
+walks the tree itself, so it resolves every file it reaches for the same
+reason: a symlink out of the repository is not this repository, whatever it is
+called here.
 
 Errors come back as data rather than exceptions. A raised exception ends the
 run over one bad argument; an error the model can read lets it correct itself
@@ -12,11 +15,19 @@ on the next step, which is the whole point of a loop.
 Every tool is a coroutine and every filesystem call is offloaded with
 asyncio.to_thread, so agents sharing one event loop never block each other on
 a slow read or a wide search.
+
+Tool output is the scratchpad, so it is budgeted like one. No single result may
+take more than a sixth of a slot, and every result that was cut says so and
+says where to continue. A read that could only return a prefix was the measured
+failure: a 20 KB read is about 5,700 tokens, most of an 8192-token slot, and one
+such call ended the run.
 """
 
 from __future__ import annotations
 
 import asyncio
+import codecs
+import os
 import re
 from pathlib import Path
 from typing import Annotated, Final, Literal
@@ -24,17 +35,38 @@ from typing import Annotated, Final, Literal
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, ConfigDict, Field
 
+from istari.tokens import CHARS_PER_TOKEN
+
 SKIP_DIRS: Final[frozenset[str]] = frozenset(
     {".git", ".venv", "weights", ".worktrees", "__pycache__", "node_modules", ".pytest_cache"}
 )
-# Sized against an 8192-token slot, measured: six 8 KB reads plus the
-# transcript asked for 8480 tokens and llama-server refused the request. Tool
-# output is the scratchpad, so it is budgeted like one.
+# The caps a tool may never exceed, whatever slot it is given. The per-slot
+# budget below is usually the smaller of the two.
 MAX_SEARCH_MATCHES: Final[int] = 20
 MAX_LIST_ENTRIES: Final[int] = 200
 MAX_READ_BYTES: Final[int] = 20_000
 DEFAULT_READ_BYTES: Final[int] = 2_000
 MAX_MATCH_TEXT: Final[int] = 160
+MIN_LIST_ENTRIES: Final[int] = 10
+MIN_SEARCH_MATCHES: Final[int] = 5
+
+RESULT_SHARE: Final[float] = 1 / 6
+"""The share of a slot one tool result may take.
+
+Eight results at a sixth each would fill more than a slot on their own, so this
+is a cap per result and not a promise that eight fit; the transcript, the
+charter and the report need room too. What it buys is that no single call can
+end a run, which is what a 20 KB read did.
+"""
+ENTRY_CHARS: Final[int] = 64
+"""What one directory entry costs a result, estimated: a name and a kind."""
+MATCH_CHARS: Final[int] = 200
+"""What one search match costs a result, estimated: 160 characters of line and its path."""
+
+
+def result_budget_bytes(ctx_per_slot: int) -> int:
+    """Bytes one tool result may put into a slot that holds ctx_per_slot tokens."""
+    return int(ctx_per_slot * RESULT_SHARE * CHARS_PER_TOKEN)
 
 
 class ToolFailure(BaseModel):
@@ -59,6 +91,8 @@ class ListDirResult(BaseModel):
     ok: Literal[True] = True
     path: str
     entries: list[DirEntry]
+    total_entries: int = Field(description="How many entries the directory holds, cut or not.")
+    truncated: bool = Field(description="True when entries holds fewer than total_entries.")
 
 
 class ReadFileResult(BaseModel):
@@ -66,9 +100,29 @@ class ReadFileResult(BaseModel):
 
     ok: Literal[True] = True
     path: str
-    size_bytes: int
-    truncated: bool
+    size_bytes: int = Field(description="The size of the whole file.")
+    truncated: bool = Field(description="True when the file continues past next_offset.")
     content: str
+    offset: int = Field(description="Where this chunk starts, in bytes from the top of the file.")
+    next_offset: int = Field(description="Where the next chunk starts; equal to size_bytes at the end.")
+
+
+class AlreadyRead(BaseModel):
+    """A read that asked for bytes this run already has.
+
+    Not an error: nothing is wrong with the call, there is simply nothing new
+    to return. Re-reading a range was what a small model did when it was unsure,
+    and the second copy cost a slot's worth of context to learn nothing.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: Literal[True] = True
+    path: str
+    offset: int
+    next_offset: int = Field(description="Where the bytes this run has not seen start.")
+    already_read: Literal[True] = True
+    note: str
 
 
 class SearchMatch(BaseModel):
@@ -85,6 +139,7 @@ class SearchResult(BaseModel):
     ok: Literal[True] = True
     pattern: str
     matches: list[SearchMatch]
+    truncated: bool = Field(description="True when a further match was found and left out.")
 
 
 def resolve_in_root(root: Path, raw: str) -> Path:
@@ -111,46 +166,125 @@ def fail_payload(message: str) -> str:
     return dump_payload(ToolFailure(error=message))
 
 
-def _entries(target: Path) -> list[DirEntry]:
+def _entries(target: Path, limit: int) -> tuple[list[DirEntry], int]:
+    children = sorted(target.iterdir())
     return [
         DirEntry(name=child.name, kind="dir" if child.is_dir() else "file")
-        for child in sorted(target.iterdir())[:MAX_LIST_ENTRIES]
-    ]
+        for child in children[:limit]
+    ], len(children)
 
 
-def _read(target: Path, limit: int) -> tuple[bytes, bool]:
+def _incomplete(text: bytes) -> int:
+    """How many bytes at the end of text belong to a character that is not complete.
+
+    An incremental decoder is the authority on where a character ends: what it
+    keeps back, waiting for input that has not arrived, is exactly the part of
+    the last character still missing. Three bytes is the most it can hold - a
+    four-byte character without its last byte.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    decoder.decode(text, final=False)
+    return len(decoder.getstate()[0])
+
+
+def _read(target: Path, offset: int, limit: int) -> tuple[bytes, int, int, int]:
+    """One chunk of a file: its bytes, where it starts, where it ends, and the file's size.
+
+    A chunk that continues from an offset must not split a character, or the
+    text the model reads has a replacement character where a letter was. So the
+    chunk starts at the first byte of the character the offset falls in - up to
+    three bytes earlier - and ends at the last complete character it read. The
+    offsets it reports are the real ones, so the next read continues from where
+    this one stopped rather than from where it was asked to start.
+    """
+    size = target.stat().st_size
+    start = min(offset, size)
+    back = min(4, start)
     with target.open("rb") as fh:
-        raw = fh.read(limit)
-    return raw, target.stat().st_size > len(raw)
+        fh.seek(start - back)
+        raw = fh.read(back + limit)
+    if back:
+        held = _incomplete(raw[:back])
+        raw, start = raw[back - held:], start - held
+    raw = raw[:len(raw) - _incomplete(raw)] or raw
+    return raw, start, start + len(raw), size
 
 
-def _search(base: Path, root: Path, compiled: re.Pattern[str], limit: int) -> list[SearchMatch]:
-    candidates = [base] if base.is_file() else sorted(base.rglob("*"))
+def _covered(served: list[tuple[int, int, bool]], start: int, end: int) -> tuple[int, int] | None:
+    """The range already returned that holds every byte from start to end, or None.
+
+    A range that ran to the end of the file holds everything after it as well:
+    the file has no bytes past it, whatever the call asked for.
+    """
+    return next(((lo, hi) for lo, hi, at_eof in served
+                 if lo <= start and (end <= hi or (at_eof and start <= hi))), None)
+
+
+def _candidates(base: Path) -> list[Path]:
+    """Every file under base a search may read, in path order.
+
+    The skip list prunes the walk rather than filtering its result. A
+    repository with a virtualenv in it holds tens of thousands of paths under
+    .venv, and resolving each one only to discard it was most of the cost of a
+    whole-repository search: 830ms of one here, against 7ms once the walk is pruned.
+    """
+    if base.is_file():
+        return [base]
+    found: list[Path] = []
+    for directory, subdirs, files in os.walk(base):
+        # In place, which is how os.walk is told which directories to leave alone.
+        subdirs[:] = [name for name in subdirs if name not in SKIP_DIRS]
+        found.extend(Path(directory) / name for name in files)
+    found.sort(key=str)
+    return found
+
+
+def _search(base: Path, root: Path, compiled: re.Pattern[str],
+            limit: int) -> tuple[list[SearchMatch], bool]:
+    candidates = _candidates(base)
     matches: list[SearchMatch] = []
+    seen: set[Path] = set()
     for candidate in candidates:
-        if len(matches) >= limit:
-            break
-        if not candidate.is_file():
+        try:
+            # Resolved per file, not per directory: a whole-repository search
+            # walks into a symlink that points outside the root unless every
+            # file it reaches is checked. The reported path is the real one.
+            target = resolve_in_root(root, str(candidate))
+        except (ValueError, OSError):
             continue
-        relative = candidate.relative_to(root)
+        # One file is one set of matches, however many names it is reachable
+        # under inside the root.
+        if not target.is_file() or target in seen:
+            continue
+        seen.add(target)
+        relative = target.relative_to(root)
         if any(part in SKIP_DIRS for part in relative.parts):
             continue
         try:
-            text = candidate.read_text(encoding="utf-8")
+            text = target.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
             continue
         for number, line in enumerate(text.splitlines(), start=1):
             if compiled.search(line):
+                if len(matches) >= limit:
+                    return matches, True
                 matches.append(SearchMatch(path=relative.as_posix(), line=number,
                                            text=line.strip()[:MAX_MATCH_TEXT]))
-                if len(matches) >= limit:
-                    break
-    return matches
+    return matches, False
 
 
-def repo_tools(root: Path) -> list[BaseTool]:
-    """The tool set an agent gets for one repository root."""
+def repo_tools(root: Path, *, result_budget: int = MAX_READ_BYTES) -> list[BaseTool]:
+    """The tool set an agent gets for one repository root.
+
+    result_budget is how many bytes one result may put into a slot; the harness
+    passes what its slot allows, and the default is the largest a result may
+    ever be, for a caller that has no slot to size against.
+    """
     root = Path(root).resolve()
+    read_default = min(DEFAULT_READ_BYTES, result_budget)
+    list_limit = min(MAX_LIST_ENTRIES, max(MIN_LIST_ENTRIES, result_budget // ENTRY_CHARS))
+    match_limit = min(MAX_SEARCH_MATCHES, max(MIN_SEARCH_MATCHES, result_budget // MATCH_CHARS))
+    served: dict[str, list[tuple[int, int, bool]]] = {}
 
     @tool
     async def list_dir(
@@ -161,8 +295,9 @@ def repo_tools(root: Path) -> list[BaseTool]:
             target = resolve_in_root(root, path)
             if not target.is_dir():
                 return fail_payload(f"not a directory: {path!r}")
-            entries = await asyncio.to_thread(_entries, target)
-            return dump_payload(ListDirResult(path=path, entries=entries))
+            entries, total = await asyncio.to_thread(_entries, target, list_limit)
+            return dump_payload(ListDirResult(path=path, entries=entries, total_entries=total,
+                                              truncated=total > len(entries)))
         except (ValueError, OSError) as exc:
             return fail_payload(str(exc))
 
@@ -170,16 +305,29 @@ def repo_tools(root: Path) -> list[BaseTool]:
     async def read_file(
         path: Annotated[str, Field(description="Repo-relative file path, e.g. 'src/istari/agent/react.py'.")],
         max_bytes: Annotated[int, Field(ge=1, le=MAX_READ_BYTES,
-                                        description="How much of the file to return.")] = DEFAULT_READ_BYTES,
+                                        description="How much of the file to return; a slot-sized cap applies.")] = read_default,
+        offset: Annotated[int, Field(ge=0, description="Byte offset to start at; "
+                                        "use next_offset to continue a file that was truncated.")] = 0,
     ) -> str:
-        """Read a file inside the repository."""
+        """Read part of a file inside the repository. When truncated is true, read again with offset=next_offset."""
         try:
             target = resolve_in_root(root, path)
             if not target.is_file():
                 return fail_payload(f"not a file: {path!r}")
-            raw, truncated = await asyncio.to_thread(_read, target, max_bytes)
-            return dump_payload(ReadFileResult(path=path, size_bytes=len(raw), truncated=truncated,
-                                        content=raw.decode("utf-8", "replace")))
+            relative = target.relative_to(root).as_posix()
+            limit = min(max_bytes, result_budget)
+            seen = served.setdefault(relative, [])
+            if (held := _covered(seen, offset, offset + limit)) is not None:
+                return dump_payload(AlreadyRead(
+                    path=relative, offset=offset, next_offset=held[1],
+                    note="these bytes were already returned by an earlier read; "
+                         "read from next_offset for the rest of the file"))
+            raw, start, next_offset, size = await asyncio.to_thread(_read, target, offset, limit)
+            seen.append((start, next_offset, next_offset >= size))
+            return dump_payload(ReadFileResult(path=path, size_bytes=size,
+                                               truncated=next_offset < size,
+                                               content=raw.decode("utf-8", "replace"),
+                                               offset=start, next_offset=next_offset))
         except (ValueError, OSError) as exc:
             return fail_payload(str(exc))
 
@@ -197,7 +345,7 @@ def repo_tools(root: Path) -> list[BaseTool]:
             base = resolve_in_root(root, path)
         except ValueError as exc:
             return fail_payload(str(exc))
-        matches = await asyncio.to_thread(_search, base, root, compiled, MAX_SEARCH_MATCHES)
-        return dump_payload(SearchResult(pattern=pattern, matches=matches))
+        matches, truncated = await asyncio.to_thread(_search, base, root, compiled, match_limit)
+        return dump_payload(SearchResult(pattern=pattern, matches=matches, truncated=truncated))
 
     return [list_dir, read_file, search]
