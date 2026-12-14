@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fake_chat import ScriptedChatModel, artifact_call, tool_call
 from langchain_core.messages import AIMessage
 from pydantic import ValidationError
 
@@ -26,6 +25,7 @@ from istari.tune.judge import (
     rubric_digest,
 )
 from istari.tune.trace import MAX_RESULT_CHARS
+from tests.support.fake_chat import ScriptedChatModel, artifact_call, tool_call
 
 QUESTION = "what does notes.md say?"
 LONG = "x" * 3000

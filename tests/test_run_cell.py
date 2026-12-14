@@ -16,7 +16,6 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from fake_llama import FakeLlama, sse
 
 from istari.bench import cell, provenance, toolcall, topology
 from istari.bench import cli as cli_mod
@@ -27,6 +26,7 @@ from istari.bench import server as server_mod
 from istari.bench.commands import bench as bench_cmd
 from istari.bench.commands import scale as scale_cmd
 from istari.bench.commands import verify as verify_cmd
+from tests.support.fake_llama import FakeLlama, sse
 
 MODEL = "qwen3.5-4b"
 PREFILL_S = 0.05

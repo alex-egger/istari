@@ -13,7 +13,6 @@ import json
 from pathlib import Path
 
 import pytest
-from fake_chat import ScriptedChatModel, artifact_call, tool_call
 from langchain_core.messages import AIMessage
 
 from istari.agent.budget import BUDGET_REFUSED, CONTEXT_REFUSED
@@ -42,6 +41,7 @@ from istari.tune.trace import (
     trajectory_start,
     trajectory_verdict,
 )
+from tests.support.fake_chat import ScriptedChatModel, artifact_call, tool_call
 
 ROOT = "/home/someone/repo"
 

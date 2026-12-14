@@ -27,9 +27,9 @@ def test_installed_layout_defaults_to_the_working_directory(monkeypatch, tmp_pat
     assert models_mod._anchor_root(installed) == tmp_path
 
 
-def test_a_source_checkout_still_anchors_at_the_repo_root():
+def test_a_source_checkout_still_anchors_at_the_repo_root(repo_root):
     assert models_mod._anchor_root(Path(models_mod.__file__)) == models_mod.REPO_ROOT
-    assert models_mod.REPO_ROOT == Path(__file__).resolve().parents[1]
+    assert models_mod.REPO_ROOT == repo_root
 
 
 def test_every_model_is_well_formed():

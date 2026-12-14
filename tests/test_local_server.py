@@ -8,10 +8,10 @@ from urllib.parse import urlsplit
 
 import httpx
 import pytest
-import stub_server
 
 from istari.agent.server import serve
 from istari.bench import server as server_mod
+from tests.support import stub_server
 
 
 class _FakeServer:

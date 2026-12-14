@@ -13,10 +13,10 @@ from typing import Any
 import httpx
 import psutil
 import pytest
-import stub_server
 
 from istari.bench import telemetry as tel
 from istari.bench.server import LlamaServer, ServerConfig, default_threads, free_port
+from tests.support import stub_server
 
 
 def cfg(**kw: Any) -> ServerConfig:

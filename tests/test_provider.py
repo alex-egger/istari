@@ -5,7 +5,6 @@ from __future__ import annotations
 import time
 
 import pytest
-from fake_llama import FakeLlama
 from langchain_anthropic import ChatAnthropic
 from langchain_openai import ChatOpenAI
 
@@ -16,6 +15,7 @@ from istari.agent.provider import (
     resolve_config,
     without_stream_usage,
 )
+from tests.support.fake_llama import FakeLlama
 
 
 def test_local_is_the_default(monkeypatch: pytest.MonkeyPatch) -> None:

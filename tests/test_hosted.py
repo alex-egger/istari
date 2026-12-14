@@ -1,11 +1,11 @@
 """The hosted path, against a server that speaks both hosted APIs.
 
 The model is a langchain chat model, built the way the harness builds it and
-pointed at tests/fake_hosted.py over a real socket; the loop, the tools and the
-validator are the real ones. What is under test is everything a scripted model
-cannot show: the request the client builds, the response shape langchain
-parses, the usage the context budget reads, and what a run does when the
-endpoint refuses a key, throttles, stalls or hangs up.
+pointed at tests/support/fake_hosted.py over a real socket; the loop, the tools
+and the validator are the real ones. What is under test is everything a
+scripted model cannot show: the request the client builds, the response shape
+langchain parses, the usage the context budget reads, and what a run does when
+the endpoint refuses a key, throttles, stalls or hangs up.
 
 ISTARI_LIVE=1 asks the same question of a real provider, with the credentials
 in .env.toml, against a scratch repository rather than this checkout.
@@ -20,18 +20,6 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from fake_hosted import (
-    Cut,
-    Fail,
-    FakeHosted,
-    Hang,
-    Hosted,
-    NoStreamOptions,
-    Reply,
-    ToolCall,
-    openai_events,
-    openai_reply,
-)
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_openai import ChatOpenAI
 
@@ -45,9 +33,21 @@ from istari.agent.stream import StreamEvent, Token
 from istari.agent.validate import validate_artifact
 from istari.results import read_records, results_path
 from istari.tools import repo_tools
+from tests.support import FIXTURES
+from tests.support.fake_hosted import (
+    Cut,
+    Fail,
+    FakeHosted,
+    Hang,
+    Hosted,
+    NoStreamOptions,
+    Reply,
+    ToolCall,
+    openai_events,
+    openai_reply,
+)
 
 HOSTED: tuple[Hosted, ...] = ("openai", "anthropic")
-FIXTURES = Path(__file__).resolve().parent / "fixtures"
 LIVE = os.environ.get("ISTARI_LIVE") == "1"
 TASK = "what does notes.md say?"
 

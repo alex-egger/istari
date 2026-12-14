@@ -16,9 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fake_chat import ScriptedChatModel, artifact_call, tool_call
-from fake_harness import PASSING, FakeHarness, passing_run
-from gitfixture import init_repo
 from langchain_core.messages import AIMessage, BaseMessage
 from pydantic import SecretStr
 
@@ -47,6 +44,9 @@ from istari.results import trajectories_dir
 from istari.swarm import cli as swarm_cli
 from istari.tokens import DEFAULT_MAX_TOKENS
 from istari.tui import cli as tui_cli
+from tests.support.fake_chat import ScriptedChatModel, artifact_call, tool_call
+from tests.support.fake_harness import PASSING, FakeHarness, passing_run
+from tests.support.gitfixture import init_repo
 
 SECRET = "sk-this-must-never-be-archived"
 LONG = "x" * 900

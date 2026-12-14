@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fake_chat import ScriptedChatModel, artifact_call, tool_call
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
@@ -24,6 +23,7 @@ from istari.swarm import Journal, Outcome, Scheduler, Task, TaskResult, estimate
 from istari.swarm.scheduler import DEFAULT_OVERHEAD_TOKENS, DEFAULT_SCHEMA_TOKENS
 from istari.tokens import DEFAULT_MAX_TOKENS
 from istari.tools.repo import repo_tools
+from tests.support.fake_chat import ScriptedChatModel, artifact_call, tool_call
 
 
 def _task(index: int, root: Path, prompt: str = "what is this?") -> Task:

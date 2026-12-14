@@ -5,11 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from gitfixture import init_repo, run_git
 
 from istari.agent.validate import Finding, Verdict
 from istari.swarm import GitError, MergeQueue, WorktreePool, commit_paths
 from istari.swarm.git import index_drift
+from tests.support.gitfixture import init_repo, run_git
 
 
 def _verdict(passed: bool) -> Verdict:

@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fake_chat import ScriptedChatModel, artifact_call, tool_call
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 
@@ -39,6 +38,7 @@ from istari.tune.score import (
 )
 from istari.tune.tasks import AnswerKey, Task, load_tasks
 from istari.tune.trace import TRACE_CHECKS, TraceCounts
+from tests.support.fake_chat import ScriptedChatModel, artifact_call, tool_call
 
 AGENT = "agent-fake"
 JUDGE = "judge-fake"

@@ -6,12 +6,12 @@ import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fake_harness import PASSING, FakeHarness, passing_run
 from textual.widgets import DataTable, Input, RichLog, Static, TabbedContent, TextArea
 
 from istari.agent.stream import CallFinished, CallStarted, Token, TokenSink
 from istari.harness import RunResult, StepSink
 from istari.tui.app import LIVE_CHARS, IstariApp, ModelLine
+from tests.support.fake_harness import PASSING, FakeHarness, passing_run
 
 
 class BrokenHarness(FakeHarness):

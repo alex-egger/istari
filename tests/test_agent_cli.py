@@ -8,7 +8,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
-from fake_harness import FakeHarness, passing_run
 
 from istari.agent import cli as agent_cli
 from istari.agent.record import RunRecord
@@ -16,6 +15,7 @@ from istari.agent.schema import AgentRun, StopReason
 from istari.agent.validate import Finding, Verdict
 from istari.harness import RunResult
 from istari.results import append_record, read_records, results_path
+from tests.support.fake_harness import FakeHarness, passing_run
 
 PASSING = Verdict.of([Finding(name="produced", passed=True, detail="structured artifact returned")])
 FAILING = Verdict.of([Finding(name="produced", passed=False, detail="no structured artifact")])

@@ -5,9 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from gitfixture import init_repo, run_git
 
 from istari.swarm import GitError, WorktreePool, ref_exists
+from tests.support.gitfixture import init_repo, run_git
 
 
 async def test_acquire_gives_the_agent_its_own_checkout(tmp_path: Path) -> None:

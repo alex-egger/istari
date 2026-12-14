@@ -14,8 +14,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fake_chat import ScriptedChatModel, artifact_call, tool_call
-from gitfixture import init_repo, run_git
 from langchain_core.messages import AIMessage
 
 from istari.agent.react import run_agent
@@ -29,6 +27,8 @@ from istari.builder.validate import run_command, snapshot_finding
 from istari.results import read_records, results_path
 from istari.swarm import GitError, MergeOutcome, MergeQueue, WorktreePool, commit_paths
 from istari.swarm.git import index_snapshot
+from tests.support.fake_chat import ScriptedChatModel, artifact_call, tool_call
+from tests.support.gitfixture import init_repo, run_git
 
 
 def _change_args(paths: list[str] | None = None) -> dict:

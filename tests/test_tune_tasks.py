@@ -29,8 +29,6 @@ from istari.tune.tasks import (
     normalise_path,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
 
 def _task(key: AnswerKey) -> Task:
     return Task(id="a-task", question="a question?", key=key)
@@ -53,10 +51,10 @@ def _failed(findings) -> set[str]:
 # ---------- the set that ships ----------
 
 
-def test_the_shipped_set_is_valid_for_this_repository() -> None:
+def test_the_shipped_set_is_valid_for_this_repository(repo_root: Path) -> None:
     tasks = load_tasks(DEFAULT_TASKS)
 
-    verdict = lint_tasks(tasks, REPO_ROOT)
+    verdict = lint_tasks(tasks, repo_root)
 
     assert verdict.passed, [f"{f.name}: {f.detail}" for f in verdict.findings if not f.passed]
     assert len(tasks) >= 50, "a set this small measures a model on a handful of facts"
@@ -306,8 +304,8 @@ def test_the_command_prints_one_json_object_per_task(capsys: pytest.CaptureFixtu
 
 
 def test_checking_the_keys_against_this_repository_passes(
-        capsys: pytest.CaptureFixture[str]) -> None:
-    assert tune_cli.main(["tasks", "--check", "--root", str(REPO_ROOT)]) == 0
+        repo_root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert tune_cli.main(["tasks", "--check", "--root", str(repo_root)]) == 0
 
     assert "0 problem(s)" in capsys.readouterr().out
 

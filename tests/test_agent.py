@@ -10,7 +10,6 @@ import json
 import time
 from pathlib import Path
 
-from fake_chat import ChunkedChatModel, ScriptedChatModel, artifact_call, tool_call
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from istari.agent.budget import BUDGET_REFUSED, CONTEXT_REFUSED, CONTEXT_WARNING
@@ -34,6 +33,12 @@ from istari.agent.trajectory import TrajectoryWriter, read_trajectory
 from istari.agent.validate import validate_artifact
 from istari.builder.react import run_build
 from istari.tools import repo_tools
+from tests.support.fake_chat import (
+    ChunkedChatModel,
+    ScriptedChatModel,
+    artifact_call,
+    tool_call,
+)
 
 
 def _repo(tmp_path: Path) -> Path:

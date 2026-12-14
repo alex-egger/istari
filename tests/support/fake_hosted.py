@@ -1,6 +1,6 @@
 """A loopback server that speaks the two hosted APIs, one scripted turn at a time.
 
-The local path has tests/fake_llama.py; the hosted path had nothing, so every
+The local path has tests/support/fake_llama.py; the hosted path had nothing, so every
 claim about it - the request the client builds, the response shape it parses,
 the usage the context budget reads, what a run does when the endpoint refuses
 a key, throttles or hangs up - was untested. This is that server: a real
