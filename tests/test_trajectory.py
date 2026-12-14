@@ -42,6 +42,7 @@ from istari.agent.trajectory import (
     redact_url,
     serving_info,
 )
+from istari.bench.server import default_threads
 from istari.builder import cli as build_cli
 from istari.harness import RunResult, open_harness
 from istari.results import trajectories_dir
@@ -445,7 +446,7 @@ async def test_the_harness_records_a_run_and_the_verdict_that_judged_it(
     start, end, verdict = entries[0], entries[-2], entries[-1]
     assert isinstance(start, RunStart)
     assert start.serving == {"base_url": "http://127.0.0.1:9/v1", "slots": 4,
-                             "threads": 12, "ctx_per_slot": 8192}
+                             "threads": default_threads(), "ctx_per_slot": 8192}
     assert start.max_tokens == DEFAULT_MAX_TOKENS
     assert isinstance(end, RunEnd)
     assert isinstance(verdict, VerdictEntry)
