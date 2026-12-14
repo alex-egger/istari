@@ -7,6 +7,7 @@ schema it must report through - and in nothing else.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
 from langchain_core.language_models import BaseChatModel
@@ -39,7 +40,8 @@ async def run_build(model: BaseChatModel, task: str, root: Path, *,
                     trajectory: TrajectoryWriter | None = None,
                     ctx_per_slot: int | None = None,
                     max_tokens: int = DEFAULT_MAX_TOKENS,
-                    checkpoint: bool = False) -> BuildRun:
+                    checkpoint: bool = False,
+                    deny: Iterable[str] = ()) -> BuildRun:
     """Change the worktree at root, then report what changed.
 
     ctx_per_slot sizes the run to its slot exactly as it does for the
@@ -47,16 +49,19 @@ async def run_build(model: BaseChatModel, task: str, root: Path, *,
     context budget. max_tokens is what one call may produce, and so what the
     context budget holds back for the report. on_token is shown the model as it
     works, as it is for the investigator. checkpoint lets a run that fills its
-    slot continue in a new context, as it does for the investigator.
+    slot continue in a new context, as it does for the investigator. deny
+    names repo-relative paths both the read and write tools must withhold.
     """
     budget = result_budget_bytes(ctx_per_slot) if ctx_per_slot is not None else MAX_READ_BYTES
+    withheld = tuple(deny)
     result = await run_loop(model, task,
-                            tools=[*repo_tools(root, result_budget=budget), *edit_tools(root)],
+                            tools=[*repo_tools(root, result_budget=budget, deny=withheld),
+                                   *edit_tools(root, deny=withheld)],
                             charter=BUILDER_CHARTER, schema=ChangeArtifact,
                             instruction=REPORT_INSTRUCTION, max_tool_calls=max_steps,
                             on_step=on_step, on_token=on_token, trajectory=trajectory,
                             ctx_per_slot=ctx_per_slot, max_tokens=max_tokens,
-                            checkpoint=checkpoint)
+                            checkpoint=checkpoint, root=root)
     artifact = result.artifact if isinstance(result.artifact, ChangeArtifact) else None
     return BuildRun(task=task, steps=result.steps, artifact=artifact,
                     stopped=result.stopped, error=result.error)

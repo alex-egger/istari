@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from istari.tools import edit_tools
 
 
@@ -81,7 +83,8 @@ async def test_the_tools_refuse_the_directories_nobody_should_write(tmp_path: Pa
     for path in (".git/config", ".worktrees/agent-1/a.py"):
         out = json.loads(await tools["write_file"].ainvoke({"path": path, "content": "x"}))
         assert out["ok"] is False
-        assert "refusing to write inside" in out["error"]
+        assert "refusing to write" in out["error"]
+        assert "not part of the repository" in out["error"]
 
 
 async def test_write_file_refuses_to_clobber_a_file_that_is_not_text(tmp_path: Path) -> None:
@@ -117,6 +120,82 @@ async def test_errors_come_back_as_data(tmp_path: Path) -> None:
     assert missing["ok"] is False and "not a file" in missing["error"]
     assert empty["ok"] is False and "must not be empty" in empty["error"]
     assert a_dir["ok"] is False and "not a file" in a_dir["error"]
+
+
+async def test_writing_a_secrets_file_is_refused(tmp_path: Path) -> None:
+    tools = _tools(tmp_path)
+
+    written = json.loads(await tools["write_file"].ainvoke(
+        {"path": ".env.toml", "content": "KEY=dummy"}))
+    assert written["ok"] is False and "secrets file" in written["error"]
+    assert written["withheld"] == ".env.toml"
+    assert not (tmp_path / ".env.toml").exists()
+
+    (tmp_path / "server.pem").write_text("PLACEHOLDER\n", encoding="utf-8")
+    edited = json.loads(await tools["edit_file"].ainvoke(
+        {"path": "server.pem", "old": "PLACEHOLDER", "new": "dummy"}))
+    assert edited["ok"] is False and "secrets file" in edited["error"]
+    assert edited["withheld"] == "server.pem"
+    assert (tmp_path / "server.pem").read_text(encoding="utf-8") == "PLACEHOLDER\n"
+
+
+async def test_a_write_through_an_alias_to_a_secrets_file_is_refused(tmp_path: Path) -> None:
+    target = tmp_path / ".env.toml"
+    target.write_text("KEY=old\n", encoding="utf-8")
+    (tmp_path / "notes.md").symlink_to(target)
+    tools = _tools(tmp_path)
+
+    written = json.loads(await tools["write_file"].ainvoke(
+        {"path": "notes.md", "content": "KEY=dummy\n"}))
+    edited = json.loads(await tools["edit_file"].ainvoke(
+        {"path": "notes.md", "old": "old", "new": "dummy"}))
+
+    assert written["ok"] is False and "secrets file" in written["error"]
+    assert written["withheld"] == ".env.toml"
+    assert edited["ok"] is False and "secrets file" in edited["error"]
+    assert edited["withheld"] == ".env.toml"
+    assert target.read_text(encoding="utf-8") == "KEY=old\n"
+
+
+async def test_a_write_through_a_secret_named_symlink_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "config.toml").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / ".env").symlink_to(tmp_path / "config.toml")
+
+    out = json.loads(await _tools(tmp_path)["write_file"].ainvoke(
+        {"path": ".env", "content": "dummy"}))
+
+    assert out["ok"] is False and "secrets file" in out["error"]
+    assert out["withheld"] == ".env"
+    assert (tmp_path / "config.toml").read_text(encoding="utf-8") == "x = 1\n"
+
+
+@pytest.mark.parametrize("spelling", ["dot-slash", "absolute", "trailing-slash"])
+async def test_a_deny_entry_withholds_the_same_path_however_it_is_spelled(
+        tmp_path: Path, spelling: str) -> None:
+    (tmp_path / "eval").mkdir()
+    (tmp_path / "eval" / "key.json").write_text("answer\n", encoding="utf-8")
+    entries = {
+        "dot-slash": "./eval/key.json",
+        "absolute": str(tmp_path / "eval" / "key.json"),
+        "trailing-slash": "eval/key.json/",
+    }
+    tools = {tool.name: tool for tool in edit_tools(tmp_path, deny=(entries[spelling],))}
+
+    out = json.loads(await tools["write_file"].ainvoke(
+        {"path": "eval/key.json", "content": "dummy"}))
+
+    assert out["ok"] is False and "withheld from this run" in out["error"]
+    assert out["withheld"] == "eval/key.json"
+    assert (tmp_path / "eval" / "key.json").read_text(encoding="utf-8") == "answer\n"
+
+
+@pytest.mark.parametrize("entry", ["", "   ", "../outside"])
+def test_a_deny_entry_that_is_empty_or_escapes_fails_closed(
+        tmp_path: Path, entry: str) -> None:
+    with pytest.raises(ValueError) as exc:
+        edit_tools(tmp_path, deny=(entry,))
+
+    assert repr(entry) in str(exc.value)
 
 
 async def test_results_are_repo_relative_whatever_was_asked_for(tmp_path: Path) -> None:

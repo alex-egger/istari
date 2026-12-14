@@ -98,6 +98,17 @@ class Investigator(ScriptedChatModel):
             "read_file", {"path": "notes.md"}, "r1")])
 
 
+class Lister(ScriptedChatModel):
+    """Lists the root, then says there is no database and cites the root."""
+
+    def _next(self, messages: list[BaseMessage], **kwargs: Any) -> AIMessage:
+        if any(getattr(m, "type", "") == "tool" for m in messages):
+            return AIMessage(content="", tool_calls=[artifact_call({
+                "summary": "There is no database: the records are JSONL files.",
+                "files_touched": ["."], "risks": ["none"], "confidence": 0.8})])
+        return AIMessage(content="", tool_calls=[tool_call("list_dir", {"path": "."}, "l1")])
+
+
 def _judging_model() -> ScriptedChatModel:
     """A judge that scores 2, 2, 1, 2 through the tool call it is asked for."""
     reply = AIMessage(content="", tool_calls=[tool_call("Rubric", {
@@ -191,6 +202,16 @@ async def test_a_run_that_fails_the_key_still_has_its_other_verdicts(tmp_path: P
     assert record.key.failed_names == ("contains",)
     assert record.validator is not None and record.validator.passed
     assert record.trace.passed
+    assert not eligible(record)
+
+
+async def test_an_abstention_that_only_listed_a_directory_is_not_evidence(
+        tmp_path: Path) -> None:
+    record = await _one_run(tmp_path, "Which database stores the records?", Lister())
+
+    assert record.key.failed_names == ("evidence",)
+    assert record.validator is not None and "files_exist" in record.validator.failed_names
+    assert record.trace.passed, "the root was listed, which is what the trace check sees"
     assert not eligible(record)
 
 

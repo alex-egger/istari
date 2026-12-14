@@ -318,6 +318,40 @@ def test_content_written_into_a_secrets_file_is_withheld() -> None:
         {"path": "notes.md", "content": "hello"}, [])
 
 
+def test_a_write_through_an_alias_is_withheld_against_the_root(tmp_path: Path) -> None:
+    (tmp_path / ".env.toml").write_text(f"KEY={SECRET}\n", encoding="utf-8")
+    (tmp_path / "notes.md").symlink_to(tmp_path / ".env.toml")
+
+    args, withheld = redact_tool_args(
+        {"path": "notes.md", "content": f"KEY={SECRET}"}, root=tmp_path)
+
+    assert args["path"] == "notes.md"
+    assert SECRET not in args["content"]
+    assert "notes.md" in withheld and ".env.toml" in withheld
+    assert redact_tool_args({"path": "plain.md", "content": "hello"}, root=tmp_path) == (
+        {"path": "plain.md", "content": "hello"}, [])
+
+
+async def test_a_write_through_an_alias_has_its_content_withheld_from_the_trajectory(
+        tmp_path: Path) -> None:
+    (tmp_path / ".env.toml").write_text("KEY=old\n", encoding="utf-8")
+    (tmp_path / "notes.md").symlink_to(tmp_path / ".env.toml")
+    writer = _writer(tmp_path)
+    message = AIMessage(content="", tool_calls=[tool_call(
+        "write_file", {"path": "notes.md", "content": f"KEY={SECRET}"}, "c1")])
+
+    await writer.message(0, message)
+    await writer.finish(stopped="answered", error=None, artifact=None)
+
+    entries = read_trajectory(writer.path)
+    recorded = next(entry for entry in entries if isinstance(entry, Message))
+    assert SECRET not in json.dumps(recorded.model_dump())
+    assert "notes.md" in recorded.redacted
+    end = entries[-1]
+    assert isinstance(end, RunEnd)
+    assert "notes.md" in end.touched_secrets
+
+
 def test_a_refusal_names_the_path_it_kept_from_the_run() -> None:
     payload = {"ok": False, "error": "refusing to read '.env': it is a secrets file",
                "withheld": ".env"}

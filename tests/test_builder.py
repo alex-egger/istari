@@ -96,6 +96,62 @@ async def test_the_builder_is_bound_to_write_tools(tmp_path: Path) -> None:
     assert {"read_file", "write_file", "edit_file", "ChangeArtifact"} <= set(model.bound[0])
 
 
+async def test_the_builder_refuses_to_write_a_secrets_file(tmp_path: Path) -> None:
+    worktree = await _worktree(tmp_path)
+    model = ScriptedChatModel(script=[
+        AIMessage(content="", tool_calls=[tool_call(
+            "write_file", {"path": "secret.pem", "content": "PRIVATE KEY dummy"}, "c1")]),
+        AIMessage(content="", tool_calls=[_report(_change_args(["secret.pem"]))]),
+    ])
+
+    run = await run_build(model, "write a secret", worktree, max_steps=4)
+    results = [step for step in run.steps if isinstance(step, ToolResultStep)]
+
+    assert run.stopped == "answered"
+    assert not (worktree / "secret.pem").exists()
+    assert any("secrets file" in step.content for step in results)
+
+
+async def test_a_write_through_an_alias_to_a_secrets_file_is_withheld_from_the_record(
+        tmp_path: Path) -> None:
+    worktree = await _worktree(tmp_path)
+    (worktree / ".env.toml").write_text("KEY=old\n", encoding="utf-8")
+    (worktree / "notes.md").symlink_to(".env.toml")
+    model = ScriptedChatModel(script=[
+        AIMessage(content="", tool_calls=[tool_call(
+            "write_file", {"path": "notes.md", "content": "OPENAI_API_KEY=sk-secret"}, "c1")]),
+        AIMessage(content="", tool_calls=[_report(_change_args(["notes.md"]))]),
+    ])
+
+    run = await run_build(model, "write a secret", worktree, max_steps=4)
+
+    assert run.stopped == "answered"
+    assert (worktree / ".env.toml").read_text(encoding="utf-8") == "KEY=old\n", \
+        "the write was refused"
+    assert "sk-secret" not in run.model_dump_json(), \
+        "the record a front end keeps must not carry what the model tried to write"
+
+
+async def test_a_denied_path_is_withheld_from_both_read_and_write_tools(
+        tmp_path: Path) -> None:
+    worktree = await _worktree(tmp_path)
+    model = ScriptedChatModel(script=[
+        AIMessage(content="", tool_calls=[tool_call("read_file", {"path": "a.py"}, "c1")]),
+        AIMessage(content="", tool_calls=[tool_call(
+            "edit_file", {"path": "a.py", "old": "VALUE = 1", "new": "VALUE = 2"}, "c2")]),
+        AIMessage(content="", tool_calls=[_report(_change_args())]),
+    ])
+
+    run = await run_build(model, "raise VALUE to 2", worktree, max_steps=6, deny=("a.py",))
+    results = [step for step in run.steps
+               if isinstance(step, ToolResultStep) and step.name in {"read_file", "edit_file"}]
+
+    assert run.stopped == "answered"
+    assert (worktree / "a.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert len(results) == 2
+    assert all("withheld from this run" in step.content for step in results)
+
+
 async def test_the_investigator_is_never_bound_to_write_tools(tmp_path: Path) -> None:
     (tmp_path / "notes.md").write_text("the answer is 42\n", encoding="utf-8")
     model = ScriptedChatModel(script=[AIMessage(content="", tool_calls=[artifact_call(

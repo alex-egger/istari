@@ -217,6 +217,55 @@ async def test_a_symlink_to_a_secrets_file_is_judged_as_what_it_is(tmp_path: Pat
     assert read["withheld"] == ".env.toml", "the path is the one the repository knows"
 
 
+async def test_a_secret_named_symlink_to_an_ordinary_file_is_refused(
+        tmp_path: Path) -> None:
+    (tmp_path / "config.toml").write_text("VALUE = ordinary\n", encoding="utf-8")
+    (tmp_path / ".env").symlink_to(tmp_path / "config.toml")
+    tools = _tools(tmp_path)
+
+    read = json.loads(await tools["read_file"].ainvoke({"path": ".env"}))
+    found = json.loads(await tools["search"].ainvoke({"pattern": "VALUE"}))
+
+    assert read["ok"] is False and "secrets file" in read["error"]
+    assert read["withheld"] == ".env"
+    assert "ordinary" not in json.dumps(read)
+    assert [match["path"] for match in found["matches"]] == ["config.toml"]
+    assert all(match["path"] != ".env" for match in found["matches"])
+
+
+@pytest.mark.parametrize("spelling", ["dot-slash", "absolute", "trailing-slash"])
+async def test_every_spelling_of_a_deny_entry_withholds_the_same_path(
+        tmp_path: Path, spelling: str) -> None:
+    (tmp_path / "eval").mkdir()
+    (tmp_path / "eval" / "key.json").write_text('{"q1": "42"}', encoding="utf-8")
+    (tmp_path / "notes.md").write_text("42\n", encoding="utf-8")
+    entries = {
+        "dot-slash": "./eval/key.json",
+        "absolute": str(tmp_path / "eval" / "key.json"),
+        "trailing-slash": "eval/key.json/",
+    }
+    tools = _tools(tmp_path, deny=(entries[spelling],))
+
+    read = json.loads(await tools["read_file"].ainvoke({"path": "eval/key.json"}))
+    by_path = json.loads(await tools["search"].ainvoke(
+        {"pattern": "42", "path": "eval/key.json"}))
+    found = json.loads(await tools["search"].ainvoke({"pattern": "42"}))
+
+    assert read["ok"] is False and "withheld from this run" in read["error"]
+    assert read["withheld"] == "eval/key.json"
+    assert by_path["ok"] is False and by_path["withheld"] == "eval/key.json"
+    assert [match["path"] for match in found["matches"]] == ["notes.md"]
+
+
+@pytest.mark.parametrize("entry", ["", "   ", "../outside"])
+def test_a_deny_entry_that_is_empty_or_escapes_fails_closed(
+        tmp_path: Path, entry: str) -> None:
+    with pytest.raises(ValueError) as exc:
+        repo_tools(tmp_path, deny=(entry,))
+
+    assert repr(entry) in str(exc.value)
+
+
 async def test_a_caller_can_withhold_a_path_of_its_own(tmp_path: Path) -> None:
     (tmp_path / "eval").mkdir()
     (tmp_path / "eval" / "answers.json").write_text('{"q1": "42"}', encoding="utf-8")

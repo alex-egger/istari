@@ -49,6 +49,7 @@ from istari.secrets import SECRET_NAMES as SECRET_NAMES
 from istari.secrets import SECRET_SUFFIXES as SECRET_SUFFIXES
 from istari.secrets import is_secret_path as is_secret_path
 from istari.tokens import DEFAULT_MAX_TOKENS
+from istari.tools.repo import resolve_in_root
 
 from .schema import StopReason
 from .validate import Verdict
@@ -280,21 +281,42 @@ def redact_tool_result(payload: dict[str, Any]) -> tuple[dict[str, Any], list[st
     return payload, sorted(withheld)
 
 
-def redact_tool_args(args: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+def _resolved_relative(root: Path | str, raw: str) -> str | None:
+    """raw resolved against root as a repo-relative POSIX path, or None."""
+    try:
+        root_path = Path(root).resolve()
+        return resolve_in_root(root_path, raw).relative_to(root_path).as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+def redact_tool_args(args: dict[str, Any], root: Path | str | None = None
+                     ) -> tuple[dict[str, Any], list[str]]:
     """A tool call's arguments with the content of a secrets file withheld.
 
     A write carries its content in the call rather than in the result, so the
-    call is where a value written into .env would otherwise be archived.
+    call is where a value written into .env would otherwise be archived. With a
+    root the path is also judged as it resolves there, so an ordinary-looking
+    alias to a secrets file is redacted and the alias is recorded too.
     """
     path = args.get("path")
-    if not isinstance(path, str) or not is_secret_path(path):
+    if not isinstance(path, str):
+        return args, []
+    withheld: set[str] = set()
+    if is_secret_path(path):
+        withheld.add(path)
+    elif root is not None:
+        resolved = _resolved_relative(root, path)
+        if resolved is not None and is_secret_path(resolved):
+            withheld.update((resolved, path))
+    if not withheld:
         return args, []
     replaced = [key for key, value in args.items() if key != "path" and isinstance(value, str)]
     if not replaced:
         return args, []
     scrubbed = {key: (_placeholder(value) if key in replaced else value)
                 for key, value in args.items()}
-    return scrubbed, [path]
+    return scrubbed, sorted(withheld)
 
 
 def _digest(text: str) -> str:
@@ -381,7 +403,7 @@ class TrajectoryWriter:
 
         calls: list[ToolCall] = []
         for call in getattr(message, "tool_calls", None) or []:
-            args, paths = redact_tool_args(dict(call.get("args") or {}))
+            args, paths = redact_tool_args(dict(call.get("args") or {}), root=self._root)
             withheld.update(paths)
             calls.append(ToolCall(id=call.get("id"), name=str(call.get("name", "")), args=args))
 

@@ -15,13 +15,20 @@ harness commits, and the harness runs the tests.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Annotated, Final, Literal
 
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, ConfigDict, Field
 
-from .repo import SKIP_DIRS, dump_payload, fail_payload, resolve_in_root
+from .repo import (
+    dump_payload,
+    fail_payload,
+    normalise_deny,
+    resolve_in_root,
+    withheld_target,
+)
 
 # Same order as a read: a write that would not fit in a read is not a useful
 # write, and an 8192-token slot has to hold the file plus the transcript.
@@ -55,12 +62,23 @@ class EditFileResult(BaseModel):
     bytes_written: int
 
 
-def _target(root: Path, raw: str) -> tuple[Path, str]:
+class _Withheld(ValueError):
+    """A refusal that names the path kept from the run, as the read tools do."""
+
+    def __init__(self, message: str, withheld: str) -> None:
+        super().__init__(message)
+        self.withheld = withheld
+
+
+def _target(root: Path, raw: str,
+            deny: frozenset[str] = frozenset()) -> tuple[Path, str]:
     """Absolute path inside root plus its repo-relative form, or ValueError."""
+    root = Path(root).resolve()
     target = resolve_in_root(root, raw)
-    relative = target.relative_to(Path(root).resolve())
-    if any(part in SKIP_DIRS for part in relative.parts):
-        raise ValueError(f"refusing to write inside {relative.parts[0]!r}")
+    relative = target.relative_to(root)
+    if (refusal := withheld_target(root, raw, target, deny)) is not None:
+        reason, withheld = refusal
+        raise _Withheld(f"refusing to write {raw!r}: {reason}", withheld)
     if target.is_dir():
         raise ValueError(f"not a file: {raw!r}")
     return target, relative.as_posix()
@@ -80,8 +98,13 @@ def _read_text(target: Path) -> str:
         raise ValueError(f"{target.name} is not a text file") from exc
 
 
-def edit_tools(root: Path) -> list[BaseTool]:
-    """Tools that change files inside root. Nothing here can leave it."""
+def edit_tools(root: Path, *, deny: Iterable[str] = ()) -> list[BaseTool]:
+    """Tools that change files inside root. Nothing here can leave it.
+
+    deny names repo-relative paths this run may not write, on the same terms as
+    the read tools: root, SKIP_DIRS, secrets names and the caller's deny list.
+    """
+    withheld = normalise_deny(root, deny)
 
     @tool
     async def write_file(
@@ -90,7 +113,7 @@ def edit_tools(root: Path) -> list[BaseTool]:
     ) -> str:
         """Create a file, or replace the whole content of an existing one."""
         try:
-            target, relative = _target(root, path)
+            target, relative = _target(root, path, withheld)
             data = content.encode("utf-8")
             if len(data) > MAX_WRITE_BYTES:
                 return fail_payload(f"{len(data)} bytes exceeds the {MAX_WRITE_BYTES} byte limit")
@@ -100,6 +123,8 @@ def edit_tools(root: Path) -> list[BaseTool]:
             await asyncio.to_thread(_write, target, data)
             return dump_payload(WriteFileResult(path=relative, created=created,
                                                bytes_written=len(data)))
+        except _Withheld as exc:
+            return fail_payload(str(exc), withheld=exc.withheld)
         except (ValueError, OSError) as exc:
             return fail_payload(str(exc))
 
@@ -113,7 +138,7 @@ def edit_tools(root: Path) -> list[BaseTool]:
         try:
             if not old:
                 return fail_payload("old text must not be empty")
-            target, relative = _target(root, path)
+            target, relative = _target(root, path, withheld)
             if not target.is_file():
                 return fail_payload(f"not a file: {path!r}")
             text = await asyncio.to_thread(_read_text, target)
@@ -128,6 +153,8 @@ def edit_tools(root: Path) -> list[BaseTool]:
             await asyncio.to_thread(_write, target, data)
             return dump_payload(EditFileResult(path=relative, replacements=1,
                                               bytes_written=len(data)))
+        except _Withheld as exc:
+            return fail_payload(str(exc), withheld=exc.withheld)
         except (ValueError, OSError) as exc:
             return fail_payload(str(exc))
 

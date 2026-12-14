@@ -133,13 +133,16 @@ def _is_context_overflow(exc: BaseException) -> bool:
     return any(marker in text for marker in CONTEXT_MARKERS)
 
 
-def describe(message: BaseMessage) -> StepRecord | None:
+def describe(message: BaseMessage, root: Path | None = None) -> StepRecord | None:
     """Journal entry for one message, or None for messages that carry no action.
 
     The entry is what a run record, a terminal and a journal all show, so it is
     redacted here rather than in each of them: content read from a secrets file
     is withheld from the record and from the screen, not only from the
-    trajectory. What was withheld is named on the step, and so are the paths the
+    trajectory. root is the repository the run works in, when the caller knows
+    it: a call's path is then judged as it resolves there, so a write through
+    an ordinary-looking alias to a secrets file is withheld as the secrets file
+    itself would be. What was withheld is named on the step, and so are the paths the
     result proves the run opened - the record has to carry the evidence for the
     verdict, because the verdict is read from the record.
 
@@ -152,7 +155,7 @@ def describe(message: BaseMessage) -> StepRecord | None:
         if calls:
             records: list[ToolCallRecord] = []
             for call in calls:
-                args, withheld = redact_tool_args(dict(call.get("args") or {}))
+                args, withheld = redact_tool_args(dict(call.get("args") or {}), root=root)
                 records.append(ToolCallRecord(name=str(call.get("name", "")), args=args,
                                               redacted=withheld))
             return ToolCallStep(tools=records)
@@ -358,7 +361,8 @@ async def run_loop(model: BaseChatModel, task: str, *, tools: Sequence[BaseTool]
                    trajectory: TrajectoryWriter | None = None,
                    ctx_per_slot: int | None = None,
                    max_tokens: int = DEFAULT_MAX_TOKENS,
-                   checkpoint: bool = False) -> LoopResult:
+                   checkpoint: bool = False,
+                   root: Path | None = None) -> LoopResult:
     """Run one loop until it reports, runs out of budget, or fails.
 
     With checkpoint a run whose slot is nearly full is carried into a new
@@ -376,6 +380,10 @@ async def run_loop(model: BaseChatModel, task: str, *, tools: Sequence[BaseTool]
     arrives, when it is over - and nothing it is given is recorded: a token is
     for a screen. A sink that raises ends the run as an error, whichever sink
     it is, because a display that failed is a failure of the caller.
+
+    root is the repository the tools work in, when there is one: it is what a
+    tool call's path is resolved against before the record decides whether to
+    withhold what the call carried.
     """
     if trajectory is not None:
         await trajectory.start(charter=charter, tools=tools, max_tool_calls=max_tool_calls,
@@ -385,7 +393,7 @@ async def run_loop(model: BaseChatModel, task: str, *, tools: Sequence[BaseTool]
                              instruction=instruction, max_tool_calls=max_tool_calls,
                              on_step=on_step, on_token=on_token, trajectory=trajectory,
                              ctx_per_slot=ctx_per_slot, max_tokens=max_tokens,
-                             checkpoint=checkpoint)
+                             checkpoint=checkpoint, root=root)
     except BaseException as exc:
         if trajectory is not None:
             trajectory.finish_now(stopped="error", error=f"{type(exc).__name__}: {exc}",
@@ -414,7 +422,8 @@ async def _segment(agent: CompiledStateGraph, first: Sequence[BaseMessage], *,
                    schema: type[BaseModel], sink: TokenSink | None, on_step: StepSink | None,
                    trajectory: TrajectoryWriter | None, written: int,
                    names: frozenset[str], held: frozenset[str], named: dict[int, str],
-                   budget: int, attempted: int, limit: int) -> _Segment:
+                   budget: int, attempted: int, limit: int,
+                   root: Path | None = None) -> _Segment:
     """Run one agent over the messages it starts with, and journal what it does.
 
     budget is the run's whole tool-call budget and attempted what it has asked
@@ -460,7 +469,7 @@ async def _segment(agent: CompiledStateGraph, first: Sequence[BaseMessage], *,
             for offset, message in enumerate(transcript[seen:]):
                 if trajectory is not None:
                     await trajectory.message(written + seen + offset, message)
-                record = describe(message)
+                record = describe(message, root=root)
                 if record is None:
                     continue
                 if isinstance(record, ToolCallStep):
@@ -573,7 +582,8 @@ async def _loop(model: BaseChatModel, task: str, *, tools: Sequence[BaseTool], c
                 trajectory: TrajectoryWriter | None,
                 ctx_per_slot: int | None,
                 max_tokens: int,
-                checkpoint: bool) -> LoopResult:
+                checkpoint: bool,
+                root: Path | None = None) -> LoopResult:
     names = {tool.name for tool in tools}
     held = CONTENT_TOOLS & names
 
@@ -620,7 +630,7 @@ async def _loop(model: BaseChatModel, task: str, *, tools: Sequence[BaseTool], c
         segment = await _segment(agent, first, schema=schema, sink=sink, on_step=on_step,
                                  trajectory=trajectory, written=written, names=frozenset(names),
                                  held=held, named=named, budget=max_tool_calls,
-                                 attempted=attempted,
+                                 attempted=attempted, root=root,
                                  limit=_recursion_limit(agent, investigation.left))
         steps.extend(segment.steps)
         written += len(segment.transcript)
@@ -704,7 +714,7 @@ async def run_agent(model: BaseChatModel, task: str, root: Path, *,
                             charter=CHARTER, schema=Artifact, max_tool_calls=max_steps,
                             on_step=on_step, on_token=on_token, trajectory=trajectory,
                             ctx_per_slot=ctx_per_slot, max_tokens=max_tokens,
-                            checkpoint=checkpoint)
+                            checkpoint=checkpoint, root=root)
     artifact = result.artifact if isinstance(result.artifact, Artifact) else None
     return AgentRun(task=task, steps=result.steps, artifact=artifact,
                     stopped=result.stopped, error=result.error)

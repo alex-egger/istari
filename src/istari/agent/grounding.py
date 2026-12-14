@@ -111,6 +111,21 @@ class ReadEvidence:
         """The cited paths the run never opened, listed or matched, in the order cited."""
         return [path for path in cited if not self.was_read(path)]
 
+    def saw_content(self, path: str) -> bool:
+        """Whether a path is one whose content the run was shown.
+
+        Stricter than was_read and wider than was_opened: a read returned the
+        file and a search returned a line of it, and either is evidence of what
+        the file says. A listing returned neither, for the directory it named or
+        for the files inside it, so it is not evidence that anyone looked.
+        """
+        folded = relative_path(path, self.root)
+        return folded in self.opened or folded in self.matched
+
+    def content_unseen(self, cited: Iterable[str]) -> list[str]:
+        """The cited paths whose content the run was never shown, in the order cited."""
+        return [path for path in cited if not self.saw_content(path)]
+
     def was_opened(self, path: str) -> bool:
         """Whether a path is one the run actually opened.
 

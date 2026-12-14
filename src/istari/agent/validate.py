@@ -98,6 +98,7 @@ def validate_fields(data: Mapping[str, Any], root: Path, *,
         return findings
 
     missing: list[str] = []
+    not_files: list[str] = []
     escaping: list[str] = []
     for raw in paths:
         if not isinstance(raw, str):
@@ -108,11 +109,19 @@ def validate_fields(data: Mapping[str, Any], root: Path, *,
         except ValueError:
             escaping.append(raw)
             continue
-        if not path.exists():
-            missing.append(raw)
+        # A file, not merely something that is there: the field is the paths
+        # the run read, and a directory is not one. "." and "" both resolve to
+        # the root, which used to pass here and let a run cite the repository
+        # itself as the place it had looked.
+        if path.is_file():
+            continue
+        (not_files if path.exists() else missing).append(raw)
 
-    findings.append(Finding(name="files_exist", passed=not missing,
-                            detail=f"not found: {missing}" if missing else f"{len(paths)} paths exist"))
+    findings.append(Finding(
+        name="files_exist", passed=not missing and not not_files,
+        detail="; ".join(part for part in (f"not found: {missing}" if missing else "",
+                                           f"not a file: {not_files}" if not_files else "")
+                        if part) or f"{len(paths)} paths exist"))
     findings.append(Finding(name="paths_inside_root", passed=not escaping,
                             detail=f"escape the root: {escaping}" if escaping else "no path escapes"))
     return findings

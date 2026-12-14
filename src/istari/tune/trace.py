@@ -109,7 +109,7 @@ def _cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else f"{text[:limit]}… (+{len(text) - limit} chars)"
 
 
-def _evidence(messages: Sequence[Message], root: str) -> ReadEvidence:
+def read_evidence(messages: Sequence[Message], root: str) -> ReadEvidence:
     """What the run actually saw, as its tool results prove it.
 
     Only a successful result is evidence. A read that failed saw nothing, and a
@@ -163,7 +163,7 @@ def check_trace(entries: Sequence[TrajectoryEntry]) -> Verdict:
         read = Finding(name="cited_were_read", passed=False,
                        detail="files_touched is not a list")
     else:
-        unread = _evidence(messages, root).unread(cited)
+        unread = read_evidence(messages, root).unread(cited)
         if unread:
             detail = f"cited but never opened, listed or matched: {unread}"
         elif cited:

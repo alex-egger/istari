@@ -35,8 +35,10 @@ from .trace import (
     TRACE_CHECKS,
     TraceCounts,
     check_trace,
+    read_evidence,
     trace_counts,
     trajectory_end,
+    trajectory_messages,
     trajectory_start,
     trajectory_verdict,
 )
@@ -146,7 +148,9 @@ async def score_run(task: Task, entries: Sequence[TrajectoryEntry], *, trajector
         task_id=task.id, question=task.question, provider=start.provider, model=start.model,
         root=start.root, run_id=start.id, stopped=end.stopped if end is not None else None,
         error=end.error if end is not None else None, artifact=artifact,
-        validator=_validator(entries), key=check_answer(task, artifact),
+        validator=_validator(entries),
+        key=check_answer(task, artifact,
+                         evidence=read_evidence(trajectory_messages(entries), start.root)),
         key_sha256=key_digest(task),
         trace=check_trace(entries), counts=trace_counts(entries), judge=judgement,
         trajectory=str(trajectory), at=time.time())

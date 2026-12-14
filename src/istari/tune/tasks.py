@@ -10,7 +10,8 @@ cannot be talked into anything.
 Two halves, both deterministic:
 
   check_answer  judges one artifact against one key. It reads no file and calls no
-                model, so the same answer scores the same on every machine.
+                model, so the same answer scores the same on every machine; the
+                run's evidence, when there is one, is handed to it.
   lint_key      judges a key against the repository. A key that requires a string
                 no cited file contains is a question nobody can answer from the
                 repository, and a key that requires nothing passes every answer.
@@ -33,6 +34,7 @@ from typing import Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from istari.agent.grounding import ReadEvidence
 from istari.agent.schema import Artifact
 from istari.agent.validate import Finding, Verdict
 
@@ -55,7 +57,9 @@ finding as a thing that is not there, and a key that accepted the first would
 reward a model for not having looked hard enough. An abstention also has to
 cite at least one path - where it looked - which is checked in check_answer
 rather than in the key, because a key names files that hold the answer and
-there is no such file for a thing that is not there.
+there is no such file for a thing that is not there. When the caller passes the
+run's evidence, that path also has to be a file whose content came back: a read,
+or a line a search matched. A listing is not looking.
 """
 
 _SEPARATORS: Final[re.Pattern[str]] = re.compile(r"[\s_]+")
@@ -169,7 +173,31 @@ def load_tasks(path: Path) -> list[Task]:
     return tasks
 
 
-def check_answer(task: Task, artifact: Artifact | Mapping[str, Any] | None) -> Verdict:
+def _evidence_finding(paths: Sequence[str], evidence: ReadEvidence | None) -> Finding:
+    """Whether an abstention says where it looked, and whether it looked there.
+
+    Without the run's evidence - a caller scoring a bare artifact - a citation
+    is all there is to go on. With it, at least one cited path has to be a file
+    whose content came back: a read, or a line a search matched. A directory
+    that was listed, or a file whose parent was, is not where anyone looked.
+    """
+    if not paths:
+        return Finding(name="evidence", passed=False,
+                       detail="cites nothing: an abstention has to say where it looked")
+    if evidence is None:
+        return Finding(name="evidence", passed=True,
+                       detail=f"{len(paths)} path(s) cited as where it looked")
+    unseen = evidence.content_unseen(paths)
+    if len(unseen) == len(paths):
+        return Finding(name="evidence", passed=False,
+                       detail=f"none of the cited paths was opened or matched: {list(paths)}")
+    return Finding(name="evidence", passed=True,
+                   detail=f"{len(paths) - len(unseen)} of {len(paths)} cited path(s) "
+                          "were opened or matched")
+
+
+def check_answer(task: Task, artifact: Artifact | Mapping[str, Any] | None, *,
+                 evidence: ReadEvidence | None = None) -> Verdict:
     """Judge one answer against one key.
 
     Pure by design: no filesystem, no clock, no model. The artifact validator
@@ -222,12 +250,9 @@ def check_answer(task: Task, artifact: Artifact | Mapping[str, Any] | None) -> V
             else "no explicit negation: the answer does not say there is none"))
         # A key can name the files a positive answer has to cite, and an
         # abstention has no such file to name. So the evidence is required here:
-        # "there is none" with nothing cited is a guess, and the trajectory
-        # check then decides whether the path it cited was one it read.
-        findings.append(Finding(
-            name="evidence", passed=bool(paths),
-            detail=f"{len(paths)} path(s) cited as where it looked" if paths
-            else "cites nothing: an abstention has to say where it looked"))
+        # "there is none" with nothing cited is a guess, and with the run's own
+        # evidence the citation has to be a file the run was shown.
+        findings.append(_evidence_finding(paths, evidence))
 
     return Verdict.of(findings)
 

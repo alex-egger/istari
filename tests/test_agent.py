@@ -619,6 +619,19 @@ def test_a_write_to_a_secrets_file_is_withheld_from_the_call() -> None:
     assert "sk-secret" not in step.model_dump_json()
 
 
+def test_a_write_through_an_alias_to_a_secrets_file_is_withheld_too(tmp_path: Path) -> None:
+    (tmp_path / ".env.toml").write_text("KEY=old\n", encoding="utf-8")
+    (tmp_path / "notes.md").symlink_to(".env.toml")
+    call = AIMessage(content="", tool_calls=[tool_call(
+        "write_file", {"path": "notes.md", "content": "OPENAI_API_KEY=sk-secret"}, "c1")])
+
+    step = describe(call, root=tmp_path)
+
+    assert isinstance(step, ToolCallStep)
+    assert step.tools[0].redacted == [".env.toml", "notes.md"], "the alias is named as well"
+    assert "sk-secret" not in step.model_dump_json()
+
+
 # ---------- the model as it works: a second sink, for a screen ----------
 
 TASK = "what does notes.md say?"
@@ -816,6 +829,19 @@ def test_validator_rejects_a_path_outside_the_root(tmp_path: Path) -> None:
 
     assert not verdict.passed
     assert any(f.name == "paths_inside_root" and not f.passed for f in verdict.findings)
+
+
+def test_validator_rejects_a_directory_cited_as_read(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    artifact = Artifact(summary="x", files_touched=["pkg", ".", ""], risks=[], confidence=0.5)
+    steps = [ToolResultStep(name="list_dir", content="{}", paths=["."])]
+
+    verdict = validate_artifact(artifact, tmp_path, steps=steps)
+
+    assert verdict.failed_names == ("files_exist",), (
+        "a directory is not a path anyone read, and '.' and '' are the root")
+    detail = next(f.detail for f in verdict.findings if f.name == "files_exist")
+    assert "not a file: ['pkg', '.', '']" in detail
 
 
 def test_validator_accepts_a_real_path_the_run_opened(tmp_path: Path) -> None:

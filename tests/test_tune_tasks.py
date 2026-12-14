@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 import istari
+from istari.agent.grounding import ReadEvidence
 from istari.agent.schema import Artifact
 from istari.tune import cli as tune_cli
 from istari.tune.tasks import (
@@ -177,6 +178,35 @@ def test_an_abstention_has_to_say_where_it_looked() -> None:
         "there is none, with nothing cited, is a guess")
     assert check_answer(task, _artifact(
         "There is no database.", ["src/istari/results.py"])).passed
+
+
+def _evidence(*results: tuple[str, list[str]]) -> ReadEvidence:
+    evidence = ReadEvidence()
+    for name, paths in results:
+        evidence.add(name, paths)
+    return evidence
+
+
+def test_an_abstention_has_to_have_been_shown_where_it_says_it_looked() -> None:
+    task = _task(AnswerKey(abstain=True))
+    answer = _artifact("There is no database.", ["src/istari/results.py", "src/istari"])
+
+    assert check_answer(task, answer, evidence=_evidence(
+        ("read_file", ["src/istari/results.py"]))).passed
+    assert check_answer(task, answer, evidence=_evidence(
+        ("search", ["src/istari/results.py"]))).passed, "a matched line is the file's content"
+
+    verdict = check_answer(task, answer, evidence=_evidence(("list_dir", ["src/istari"])))
+    assert verdict.failed_names == ("evidence",), (
+        "a listing shows what a directory holds, not what the file says")
+    assert "src/istari/results.py" in next(f.detail for f in verdict.findings
+                                           if f.name == "evidence")
+
+    root = check_answer(task, _artifact("There is no database.", ["."]),
+                        evidence=_evidence(("list_dir", ["."])))
+    assert root.failed_names == ("evidence",), "the repository is not where anyone looked"
+
+    assert check_answer(task, answer).passed, "without the run, a citation is all there is"
 
 
 def test_reporting_a_failed_search_is_not_an_abstention() -> None:

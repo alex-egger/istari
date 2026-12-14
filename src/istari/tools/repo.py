@@ -182,8 +182,9 @@ def withheld_reason(relative: Path, deny: frozenset[str] = frozenset()) -> str |
     withheld afterwards; and a caller may withhold a path of its own - an
     evaluation withholds the answer key it is measuring against.
 
-    The path is the resolved one, so a symlink named notes.md that points at
-    .env.toml is judged as what it is.
+    Callers judge both the lexical name and the resolved path: a symlink named
+    notes.md that points at .env.toml must be refused, and so must a symlink
+    named .env that points at config.toml.
     """
     for part in relative.parts:
         if part in SKIP_DIRS:
@@ -194,6 +195,62 @@ def withheld_reason(relative: Path, deny: frozenset[str] = frozenset()) -> str |
     for prefix in deny:
         if posix == prefix or posix.startswith(f"{prefix}/"):
             return f"{prefix!r} is withheld from this run"
+    return None
+
+
+def normalise_deny(root: Path, deny: Iterable[str]) -> frozenset[str]:
+    """Repo-relative POSIX deny entries, resolved against root once, failing closed.
+
+    Every spelling of the same withheld path - ./eval/key.json, an absolute path
+    inside root, a trailing slash - becomes one prefix, so a caller's spelling
+    cannot change what is withheld. An entry that escapes root or names root
+    itself raises ValueError naming the entry rather than matching nothing.
+    """
+    root = Path(root).resolve()
+    entries: set[str] = set()
+    for entry in deny:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError(f"deny entry is empty: {entry!r}")
+        target = resolve_in_root(root, entry)
+        posix = target.relative_to(root).as_posix()
+        if posix in {"", "."}:
+            raise ValueError(f"deny entry names the repository root: {entry!r}")
+        entries.add(posix)
+    return frozenset(entries)
+
+
+def lexical_relative(root: Path, raw: str) -> Path | None:
+    """The repo-relative path raw names lexically, normalised but not symlink-resolved.
+
+    None when raw is not lexically inside root; the resolved check still runs,
+    and a path that only reaches inside through a symlinked parent has no
+    lexical repo-relative name to judge.
+    """
+    root = Path(root).resolve()
+    candidate = Path(raw)
+    candidate = candidate if candidate.is_absolute() else root / candidate
+    normalized = Path(os.path.normpath(str(candidate)))
+    if normalized == root:
+        return Path(".")
+    if root not in normalized.parents:
+        return None
+    return normalized.relative_to(root)
+
+
+def withheld_target(root: Path, raw: str, target: Path,
+                    deny: frozenset[str] = frozenset()) -> tuple[str, str] | None:
+    """Why raw is withheld, plus the repo-relative path the refusal names.
+
+    The lexical name and the resolved path are judged by the same rule. The
+    lexical name is checked first, so a refusal names what the model asked for
+    when that is the reason; otherwise it names the resolved path.
+    """
+    lexical = lexical_relative(root, raw)
+    if lexical is not None and (reason := withheld_reason(lexical, deny)) is not None:
+        return reason, lexical.as_posix()
+    resolved = target.relative_to(Path(root).resolve())
+    if (reason := withheld_reason(resolved, deny)) is not None:
+        return reason, resolved.as_posix()
     return None
 
 
@@ -304,18 +361,27 @@ def _search(base: Path, root: Path, compiled: re.Pattern[str], limit: int,
         try:
             # Resolved per file, not per directory: a whole-repository search
             # walks into a symlink that points outside the root unless every
-            # file it reaches is checked. The reported path is the real one.
+            # file it reaches is checked. Both names are judged: a secret-named
+            # symlink to an ordinary file is as withheld as its target would be.
             target = resolve_in_root(root, str(candidate))
         except (ValueError, OSError):
             continue
-        # One file is one set of matches, however many names it is reachable
-        # under inside the root.
-        if not target.is_file() or target in seen:
+        if not target.is_file():
             continue
-        seen.add(target)
+        try:
+            lexical = candidate.relative_to(root)
+        except ValueError:
+            lexical = None
+        if lexical is not None and withheld_reason(lexical, deny) is not None:
+            continue
         relative = target.relative_to(root)
         if withheld_reason(relative, deny) is not None:
             continue
+        # One file is one set of matches, however many names it is reachable
+        # under inside the root.
+        if target in seen:
+            continue
+        seen.add(target)
         try:
             if target.stat().st_size > MAX_SEARCH_FILE_BYTES:
                 continue
@@ -346,7 +412,7 @@ def repo_tools(root: Path, *, result_budget: int = MAX_READ_BYTES,
     against, because a key the agent can open is not a key.
     """
     root = Path(root).resolve()
-    withheld = frozenset(deny)
+    withheld = normalise_deny(root, deny)
     read_default = min(DEFAULT_READ_BYTES, result_budget)
     list_limit = min(MAX_LIST_ENTRIES, max(MIN_LIST_ENTRIES, result_budget // ENTRY_CHARS))
     match_limit = min(MAX_SEARCH_MATCHES, max(MIN_SEARCH_MATCHES, result_budget // MATCH_CHARS))
@@ -359,10 +425,9 @@ def repo_tools(root: Path, *, result_budget: int = MAX_READ_BYTES,
         """List the entries of a directory inside the repository."""
         try:
             target = resolve_in_root(root, path)
-            relative = target.relative_to(root)
-            if (reason := withheld_reason(relative, withheld)) is not None:
-                return fail_payload(f"refusing to list {path!r}: {reason}",
-                                    withheld=relative.as_posix())
+            if (refusal := withheld_target(root, path, target, withheld)) is not None:
+                reason, kept = refusal
+                return fail_payload(f"refusing to list {path!r}: {reason}", withheld=kept)
             if not target.is_dir():
                 return fail_payload(f"not a directory: {path!r}")
             entries, total = await asyncio.to_thread(_entries, target, list_limit)
@@ -382,10 +447,10 @@ def repo_tools(root: Path, *, result_budget: int = MAX_READ_BYTES,
         """Read part of a file inside the repository. When truncated is true, read again with offset=next_offset."""
         try:
             target = resolve_in_root(root, path)
+            if (refusal := withheld_target(root, path, target, withheld)) is not None:
+                reason, kept = refusal
+                return fail_payload(f"refusing to read {path!r}: {reason}", withheld=kept)
             relative_path = target.relative_to(root)
-            if (reason := withheld_reason(relative_path, withheld)) is not None:
-                return fail_payload(f"refusing to read {path!r}: {reason}",
-                                    withheld=relative_path.as_posix())
             if not target.is_file():
                 return fail_payload(f"not a file: {path!r}")
             relative = relative_path.as_posix()
@@ -419,10 +484,9 @@ def repo_tools(root: Path, *, result_budget: int = MAX_READ_BYTES,
             return fail_payload(f"invalid regular expression: {exc}")
         try:
             base = resolve_in_root(root, path)
-            relative = base.relative_to(root)
-            if (reason := withheld_reason(relative, withheld)) is not None:
-                return fail_payload(f"refusing to search {path!r}: {reason}",
-                                    withheld=relative.as_posix())
+            if (refusal := withheld_target(root, path, base, withheld)) is not None:
+                reason, kept = refusal
+                return fail_payload(f"refusing to search {path!r}: {reason}", withheld=kept)
         except ValueError as exc:
             return fail_payload(str(exc))
         try:
