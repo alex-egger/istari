@@ -94,7 +94,9 @@ class _MergeLock:
 
 
 async def _git_dir(repo: Path) -> Path:
-    return Path((await git("rev-parse", "--absolute-git-dir", cwd=repo)).strip())
+    out = (await git("rev-parse", "--git-common-dir", cwd=repo)).strip()
+    path = Path(out)
+    return path if path.is_absolute() else (repo / path).resolve()
 
 
 async def _merge_in_progress(worktree: Path) -> bool:

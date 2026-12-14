@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from argparse import Namespace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from istari.agent.provider import ProviderConfig
-from istari.harness import SwarmResult
+from istari.harness import Harness, SwarmResult
 from istari.swarm import Journal, Task, TaskResult
 from istari.swarm import cli as swarm_cli
 
@@ -35,7 +35,8 @@ async def test_a_task_missing_its_run_and_verdict_is_reported_not_a_keyerror(
     harness = _PartialHarness(tmp_path)
     args = Namespace(task=["what is this?"], root=str(tmp_path), stream=False)
 
-    code = await swarm_cli._run(args, Journal(tmp_path / "journal.jsonl"), harness)
+    code = await swarm_cli._run(args, Journal(tmp_path / "journal.jsonl"),
+                               cast(Harness, harness))
 
     captured = capsys.readouterr()
     assert code == 2

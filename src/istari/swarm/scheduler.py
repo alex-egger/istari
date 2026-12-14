@@ -238,8 +238,8 @@ class Scheduler:
             except BaseException:
                 # Cancel the rest and let each in-flight task record its
                 # cancellation before the error leaves run().
-                for worker in workers:
-                    worker.cancel()
+                for running_worker in workers:
+                    running_worker.cancel()
                 await asyncio.gather(*workers, return_exceptions=True)
                 raise
         return [self._results[task_id] for task_id in order if task_id in self._results]
