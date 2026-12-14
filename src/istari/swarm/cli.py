@@ -78,8 +78,14 @@ async def _run(args: argparse.Namespace, journal: Journal, harness: Harness) -> 
 
     print()
     for result in outcome.results:
+        run = outcome.runs.get(result.task.id)
         verdict = outcome.verdicts.get(result.task.id)
-        mark = "PASS" if verdict is not None and verdict.passed else "FAIL"
+        missing = [name for name, value in (("run", run), ("verdict", verdict))
+                   if value is None]
+        if missing:
+            print(f"missing {', '.join(missing)} for task {result.task.id!r}", file=sys.stderr)
+        mark = "MISSING" if missing else ("PASS" if verdict is not None and verdict.passed
+                                          else "FAIL")
         print(f"{result.task.id:<10} {result.task.state:<9} {mark}  {result.task.prompt[:60]}")
         path = outcome.trajectories.get(result.task.id)
         if path is not None:
@@ -89,16 +95,22 @@ async def _run(args: argparse.Namespace, journal: Journal, harness: Harness) -> 
     out = results_path(f"swarm-{config.provider}-{config.model}.jsonl")
     for result in outcome.results:
         run = outcome.runs.get(result.task.id)
-        if run is None:
+        verdict = outcome.verdicts.get(result.task.id)
+        if run is None or verdict is None:
             continue
         append_record(out, RunRecord(task=run.task, provider=config.provider, model=config.model,
                                      root=args.root, steps=run.steps, artifact=run.artifact,
                                      stopped=run.stopped, error=run.error,
-                                     verdict=outcome.verdicts[result.task.id], at=time.time()))
+                                     verdict=verdict, at=time.time()))
 
-    # The worst code any task earned: 2 when a run broke, 1 when a verdict failed.
-    return max((exit_code(outcome.runs[result.task.id], outcome.verdicts[result.task.id])
-                for result in outcome.results), default=0)
+    # The worst code any task earned: 2 when a run broke or went missing, 1 when a
+    # verdict failed.
+    codes: list[int] = []
+    for result in outcome.results:
+        run = outcome.runs.get(result.task.id)
+        verdict = outcome.verdicts.get(result.task.id)
+        codes.append(2 if run is None or verdict is None else exit_code(run, verdict))
+    return max(codes, default=0)
 
 
 async def _amain(argv: list[str] | None = None) -> int:
