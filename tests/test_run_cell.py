@@ -227,7 +227,9 @@ def test_weight_sha256_comes_from_the_manifest_not_from_hashing(monkeypatch):
     assert provenance.weight_sha256("not-fetched") is None
 
 
-def test_a_topology_row_carries_the_provenance_of_its_instances():
+def test_a_topology_row_carries_the_provenance_of_its_instances(monkeypatch):
+    # A sentinel separates the value carried from the cells from a fresh probe.
+    monkeypatch.setattr(provenance, "hardware_fingerprint", lambda: "test-box")
     servers = [FakeLlama(slots=2) for _ in range(2)]
     with ExitStack() as stack:
         for server in servers:
@@ -236,8 +238,9 @@ def test_a_topology_row_carries_the_provenance_of_its_instances():
                                                  repeats=1, warmup=0))
     for key in provenance.PROVENANCE_KEYS:
         assert key in row
+        assert all(cell[key] == row[key] for cell in row["cells"])
     assert (row["kv_quant"], row["seed"], row["usage_missing"]) == ("f16", 0, 0)
-    assert row["hardware"] == provenance.hardware_fingerprint()
+    assert row["hardware"] == "test-box"
 
 
 def stream_body() -> bytes:
