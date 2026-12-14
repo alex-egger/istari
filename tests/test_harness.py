@@ -171,6 +171,18 @@ async def test_a_task_that_cannot_fit_a_slot_is_refused_before_anything_runs(
         "discovering it as a context overflow halfway through is the expensive way to learn it")
 
 
+async def test_a_refused_task_leaves_none_of_the_batch_queued(tmp_path: Path) -> None:
+    journal = Journal(tmp_path / "journal.jsonl")
+    model = _answering_model()
+
+    async with _harness(model, _repo(tmp_path), journal=journal) as harness:
+        with pytest.raises(ValueError, match="needs about"):
+            await harness.swarm(["a question", "x" * 20_000])
+
+    assert await journal.entries() == [], "the first task was not queued for a batch that was refused"
+    assert model.calls == []
+
+
 async def test_the_callers_settings_reach_the_model_it_builds(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     seen: dict[str, object] = {}

@@ -179,6 +179,8 @@ class Harness:
         A task the scheduler refuses - one whose prompt, charter and scratchpad
         cannot fit a slot - raises before anything runs, because discovering it
         as a context overflow halfway through is the expensive way to learn it.
+        The batch is admitted as a whole, so a refusal leaves none of it queued
+        or journalled.
         """
         names = (list(ids) if ids is not None
                  else [f"task-{index + 1}" for index in range(len(tasks))])
@@ -189,8 +191,8 @@ class Harness:
         scheduler = Scheduler(slots=self.slots, ctx_per_slot=self.ctx_per_slot,
                               overhead_tokens=DEFAULT_SCHEMA_TOKENS + self.max_tokens,
                               journal=self.journal)
-        for name, prompt in zip(names, tasks, strict=True):
-            await scheduler.submit(Task(id=name, prompt=prompt, root=str(self.root)))
+        await scheduler.submit_many([Task(id=name, prompt=prompt, root=str(self.root))
+                                     for name, prompt in zip(names, tasks, strict=True)])
 
         runs: dict[str, AgentRun] = {}
         verdicts: dict[str, Verdict] = {}
