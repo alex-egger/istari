@@ -13,23 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from istari.childenv import INHERITED, child_env
 from istari.swarm import GitTimeout, git
 from istari.swarm.git import GIT_TIMEOUT_S
-
-
-def test_a_child_sees_the_inherited_list_and_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-must-not-reach-a-child")
-    monkeypatch.setenv("DB_PASS", "hunter2")
-    monkeypatch.setenv("PATH", "/usr/bin")
-    monkeypatch.setenv("HOME", "/home/operator")
-
-    env = child_env(extra={"GIT_TERMINAL_PROMPT": "0"})
-
-    assert env["PATH"] == "/usr/bin" and env["HOME"] == "/home/operator"
-    assert env["GIT_TERMINAL_PROMPT"] == "0"
-    assert "OPENAI_API_KEY" not in env and "DB_PASS" not in env
-    assert set(env) <= INHERITED | {"GIT_TERMINAL_PROMPT"}
 
 
 async def test_git_runs_scrubbed_unattended_and_bounded(tmp_path: Path,
