@@ -7,44 +7,19 @@ server did rather than what the client hoped for.
 
 from __future__ import annotations
 
-import argparse
 import asyncio
-import json
-from contextlib import ExitStack
-from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from istari.bench import cell, provenance, toolcall, topology
-from istari.bench import cli as cli_mod
+from istari.bench import cell
 from istari.bench import client as client_mod
-from istari.bench import corpus as corpus_mod
-from istari.bench import fetch as fetch_mod
-from istari.bench import server as server_mod
-from istari.bench.commands import bench as bench_cmd
-from istari.bench.commands import scale as scale_cmd
-from istari.bench.commands import verify as verify_cmd
+from tests.support.cell import MODEL, TOK_S, TOKENS, corpus, measure
 from tests.support.fake_llama import FakeLlama, sse
 
-MODEL = "qwen3.5-4b"
 PREFILL_S = 0.05
-TOK_S = 500.0
-TOKENS = 40
 # One request costs prefill plus decode; the fake holds both exactly.
 REQUEST_S = PREFILL_S + TOKENS / TOK_S
-
-
-def corpus(n: int = 4, max_tokens: int = TOKENS) -> list[dict]:
-    return corpus_mod.build_corpus(n=n, max_tokens=max_tokens)
-
-
-def measure(server: FakeLlama, *, concurrency: int = 1, n: int = 4,
-            repeats: int = 1, warmup: int = 0) -> dict:
-    with server:
-        return asyncio.run(cell.run_cell(server, MODEL, corpus(n), concurrency,
-                                              repeats=repeats, warmup=warmup))
 
 
 # ---------- throughput is ground truth ----------
@@ -206,43 +181,6 @@ def test_a_retried_request_is_counted_in_the_cell():
     assert out["output_tok_s"] > 0
 
 
-# ---------- provenance ----------
-
-def test_every_cell_records_its_provenance():
-    out = measure(FakeLlama(slots=1))
-    # Appended after the keys the existing rows already carry, so old and new
-    # cells stay comparable.
-    assert list(out)[-len(provenance.PROVENANCE_KEYS):] == list(provenance.PROVENANCE_KEYS)
-    assert out["kv_quant"] == "f16"
-    assert out["flash_attn"] is None
-    assert (out["warmup"], out["repeats"], out["seed"]) == (0, 1, 0)
-    assert out["weight_sha256"] is None or len(out["weight_sha256"]) == 64
-    assert isinstance(out["hardware"], str) and out["hardware"]
-
-
-def test_weight_sha256_comes_from_the_manifest_not_from_hashing(monkeypatch):
-    monkeypatch.setattr(provenance.fetch, "load_manifest",
-                        lambda root=None: {"m": {"sha256": "a" * 64}})
-    assert provenance.weight_sha256("m") == "a" * 64
-    assert provenance.weight_sha256("not-fetched") is None
-
-
-def test_a_topology_row_carries_the_provenance_of_its_instances(monkeypatch):
-    # A sentinel separates the value carried from the cells from a fresh probe.
-    monkeypatch.setattr(provenance, "hardware_fingerprint", lambda: "test-box")
-    servers = [FakeLlama(slots=2) for _ in range(2)]
-    with ExitStack() as stack:
-        for server in servers:
-            stack.enter_context(server)
-        row = asyncio.run(topology.run_topology(servers, MODEL, corpus(1), 2,
-                                                 repeats=1, warmup=0))
-    for key in provenance.PROVENANCE_KEYS:
-        assert key in row
-        assert all(cell[key] == row[key] for cell in row["cells"])
-    assert (row["kv_quant"], row["seed"], row["usage_missing"]) == ("f16", 0, 0)
-    assert row["hardware"] == "test-box"
-
-
 def stream_body() -> bytes:
     """A minimal scored stream: two content deltas, usage, then [DONE]."""
     return b"".join([
@@ -283,73 +221,6 @@ def test_tail_latency_is_never_below_the_median():
     assert out["latency_p95_s"] >= out["ttft_p95_s"]
 
 
-# ---------- cmd_bench ----------
-
-def test_cmd_bench_writes_one_row_per_cell(monkeypatch, tmp_path, capsys):
-    fake = FakeLlama(slots=1, tok_s=TOK_S)
-    monkeypatch.setattr(fetch_mod, "resolve", lambda *a, **kw: Path("/tmp/m.gguf"))
-    monkeypatch.setattr(server_mod, "server_for", lambda *a, **kw: fake)
-    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
-
-    args = argparse.Namespace(model=MODEL, slots="1", concurrency="1,2", threads=12,
-                              kv_quant="f16", flash_attn=None, ctx_per_slot=4096,
-                              requests=2, repeats=1, warmup=0, no_shared_prefix=False)
-    assert bench_cmd.cmd_bench(args) == 0
-
-    rows = [json.loads(line) for line in (tmp_path / f"{MODEL}.jsonl").read_text().splitlines()]
-    assert [r["concurrency"] for r in rows] == [1, 2]
-    for row in rows:
-        assert row["shared_prefix"] is True
-        assert row["slots"] == 1
-        assert "telemetry" in row and "at" in row
-    assert "out tok/s" in capsys.readouterr().out
-
-
-# ---------- cmd_verify ----------
-
-def _verify_args(**kw) -> argparse.Namespace:
-    base = {"model": MODEL, "slots": 1, "threads": 12, "ctx": 4096, "kv_quant": "f16",
-            "flash_attn": None, "repeats": 2, "threshold": 0.8}
-    base.update(kw)
-    return argparse.Namespace(**base)
-
-
-def _wire_verify(monkeypatch, tmp_path, fake: FakeLlama) -> None:
-    monkeypatch.setattr(fetch_mod, "resolve", lambda *a, **kw: Path("/tmp/m.gguf"))
-    monkeypatch.setattr(server_mod, "server_for", lambda *a, **kw: fake)
-    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
-
-
-def test_cmd_verify_passes_and_records_its_config(monkeypatch, tmp_path):
-    _wire_verify(monkeypatch, tmp_path, FakeLlama(slots=1, tool_mode="sane"))
-    assert verify_cmd.cmd_verify(_verify_args()) == 0
-
-    written = json.loads((tmp_path / f"verify-{MODEL}-np1.json").read_text())
-    assert written["verdict"] == "pass"
-    # A verdict without its config is not a verdict: the 35B MoE passed under
-    # one server config and scored 0/3 under another.
-    assert (written["slots"], written["threads"], written["kv_quant"]) == (1, 12, "f16")
-    assert written["flash_attn"] is None
-    assert {c["name"] for c in written["checks"]} == {
-        "template", "single", "multi_turn", "irrelevance"}
-
-
-def test_cmd_verify_fails_a_model_that_calls_tools_unprompted(monkeypatch, tmp_path):
-    _wire_verify(monkeypatch, tmp_path, FakeLlama(slots=1, tool_mode="always_call"))
-    assert verify_cmd.cmd_verify(_verify_args()) == 1
-    written = json.loads((tmp_path / f"verify-{MODEL}-np1.json").read_text())
-    assert written["verdict"] == "fail"
-
-
-def test_cmd_verify_is_inconclusive_when_the_server_errors(monkeypatch, tmp_path):
-    _wire_verify(monkeypatch, tmp_path, FakeLlama(slots=1, fail_status=500))
-    # Skip the retry backoff; the transport failure is the thing under test.
-    monkeypatch.setattr(toolcall, "time", SimpleNamespace(sleep=lambda _s: None))
-    assert verify_cmd.cmd_verify(_verify_args()) == 2
-    written = json.loads((tmp_path / f"verify-{MODEL}-np1.json").read_text())
-    assert written["verdict"] == "inconclusive"
-
-
 # ---------- what the cell actually measured ----------
 
 def test_reasoning_only_stream_is_flagged_and_still_measures_ttft():
@@ -374,63 +245,6 @@ def test_truncated_requests_are_counted():
     assert out["truncated_requests"] == 2
 
 
-# ---------- multi-instance ----------
-
-def test_parse_topology():
-    assert topology.parse_topology("1x4") == (1, 4, None)
-    assert topology.parse_topology("2x2@12") == (2, 2, 12)
-
-
-def test_run_topology_aggregates_across_instances():
-    servers = [FakeLlama(slots=2, tok_s=TOK_S) for _ in range(2)]
-    with ExitStack() as stack:
-        for server in servers:
-            stack.enter_context(server)
-        row = asyncio.run(topology.run_topology(servers, MODEL, corpus(2), 2,
-                                                 repeats=1, warmup=0))
-    assert row["instances"] == 2
-    assert row["total_concurrency"] == 4
-    # 2 instances x 2 requests x TOKENS each.
-    assert row["output_tokens"] == 4 * TOKENS
-    assert row["output_tok_s"] == pytest.approx(row["output_tokens"] / row["wall_s"], rel=0.01)
-    assert row["rss_total_gb"] == 8.0, "RSS must sum, not average"
-    assert row["content_requests"] == 4
-
-
-def test_run_topology_reports_the_worst_instance_ttft():
-    fast = FakeLlama(slots=1, prefill_s=0.01)
-    slow = FakeLlama(slots=1, prefill_s=0.20)
-    with ExitStack() as stack:
-        for server in (fast, slow):
-            stack.enter_context(server)
-        row = asyncio.run(topology.run_topology([fast, slow], MODEL, corpus(1), 1,
-                                                 repeats=1, warmup=0))
-    assert row["ttft_p50_s"] > 0.15, "an agent waits on the slowest instance"
-
-
-def test_cmd_scale_writes_one_row_per_topology(monkeypatch, tmp_path, capsys):
-    def factory(path, **kw):
-        return FakeLlama(slots=kw["slots"], threads=kw["threads"], tok_s=TOK_S)
-
-    monkeypatch.setattr(fetch_mod, "resolve", lambda *a, **kw: Path("/tmp/m.gguf"))
-    monkeypatch.setattr(server_mod, "server_for", factory)
-    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
-    monkeypatch.setattr(server_mod, "default_threads", lambda: 12)
-
-    args = argparse.Namespace(model=MODEL, topology="1x2,2x1", concurrency=2,
-                              ctx_per_slot=4096, kv_quant="f16", flash_attn=None,
-                              requests=2, repeats=1, warmup=0, no_shared_prefix=False)
-    assert scale_cmd.cmd_scale(args) == 0
-
-    rows = [json.loads(line)
-            for line in (tmp_path / f"{MODEL}-scale.jsonl").read_text().splitlines()]
-    assert [r["topology"] for r in rows] == ["1x2", "2x1"]
-    assert [r["instances"] for r in rows] == [1, 2]
-    # Threads split with the instances: 12 cores over 1 and 2 instances.
-    assert [r["threads_per_instance"] for r in rows] == [12, 6]
-    assert "out tok/s" in capsys.readouterr().out
-
-
 def test_payload_pins_temperature():
     # The server default is 0.8, which made identical prompts produce different
     # output lengths and cells stop being comparable.
@@ -438,25 +252,3 @@ def test_payload_pins_temperature():
     with server:
         asyncio.run(cell.run_cell(server, MODEL, corpus(1), 1, repeats=1, warmup=0))
     assert server.requests[0]["temperature"] == 0.0
-
-
-def test_scale_runs_with_the_default_topology(monkeypatch, tmp_path):
-    """Regression: the default topology was a list, and cmd_scale calls .split().
-
-    The other scale test passes a topology string, so the parser default was
-    never exercised - and `istari bench scale --model X` crashed before its
-    first cell with AttributeError.
-    """
-    def factory(path, **kw):
-        return FakeLlama(slots=kw["slots"], threads=kw["threads"], tok_s=TOK_S)
-
-    monkeypatch.setattr(fetch_mod, "resolve", lambda *a, **kw: Path("/tmp/m.gguf"))
-    monkeypatch.setattr(server_mod, "server_for", factory)
-    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
-    monkeypatch.setattr(server_mod, "default_threads", lambda: 12)
-
-    assert cli_mod.main(["scale", "--model", MODEL, "--requests", "2", "--warmup", "0"]) == 0
-
-    rows = [json.loads(line)
-            for line in (tmp_path / f"{MODEL}-scale.jsonl").read_text().splitlines()]
-    assert [r["topology"] for r in rows] == ["1x4", "2x2", "4x1"]
