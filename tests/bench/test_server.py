@@ -1,4 +1,12 @@
-"""llama-server lifecycle and machine telemetry."""
+"""The llama-server lifecycle: what a server is started with, and that it is stopped.
+
+The process is a few lines of Python on PATH where llama-server would be, so
+start, wait for health and stop are exercised without weights. What is pinned
+is the flags the config builds, the defaults measurement chose, and that a
+server is never left running: not one that exited early, not one that never
+became healthy, not one stopped while it was starting, and not one the caller
+forgot at interpreter exit.
+"""
 
 from __future__ import annotations
 
@@ -14,7 +22,6 @@ import httpx
 import psutil
 import pytest
 
-from istari.bench import telemetry as tel
 from istari.bench.server import LlamaServer, ServerConfig, default_threads, free_port
 from tests.support import stub_server
 
@@ -82,8 +89,6 @@ def test_stop_without_start_is_safe():
 def test_rss_is_zero_when_not_running():
     assert LlamaServer(cfg()).rss_bytes() == 0
 
-
-# ---------- a real process, with a stub where llama-server would be ----------
 
 
 def test_a_server_starts_answers_and_stops(llama_stub, tmp_path: Path) -> None:
@@ -175,100 +180,3 @@ def test_a_server_left_running_is_stopped_when_the_interpreter_exits(
     while psutil.pid_exists(pid) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not psutil.pid_exists(pid), "the reaper stops what the caller left running"
-
-
-def snapshot(clocks, temps=None):
-    return tel.Snapshot(at=0.0, clocks_mhz=clocks, temps_c=temps or {})
-
-
-@pytest.fixture
-def no_rated_clock(monkeypatch):
-    """The absolute check needs the kernel's numbers; these tests fix the samples only."""
-    monkeypatch.setattr(tel, "rated_max_mhz", lambda: None)
-    monkeypatch.setattr(tel, "nominal_mhz", lambda: None)
-
-
-def test_report_flags_clock_drop():
-    m = tel.ThermalMonitor()
-    m.samples = [snapshot([5000.0]), snapshot([3900.0])]
-    report = m.report()
-    assert report["throttled"] is True
-    assert any("clock fell" in r for r in report["throttle_reasons"])
-    assert report["clock_ratio"] < tel.CLOCK_DROP
-
-
-def test_report_clean_when_stable(no_rated_clock):
-    m = tel.ThermalMonitor()
-    m.samples = [snapshot([5000.0], {"cpu": 60.0}), snapshot([4950.0], {"cpu": 70.0})]
-    report = m.report()
-    assert report["throttled"] is False
-    assert report["temp_c_peak"] == 70.0
-
-
-def test_report_flags_hot_peak():
-    m = tel.ThermalMonitor()
-    m.samples = [snapshot([5000.0], {"cpu": 96.0})]
-    report = m.report()
-    assert report["throttled"] is True
-    assert any("96C" in r for r in report["throttle_reasons"])
-
-
-def test_report_survives_absent_sensors():
-    m = tel.ThermalMonitor()
-    m.samples = [snapshot([], {})]
-    report = m.report()
-    assert report["throttled"] is False
-    assert report["clock_mhz_start_max"] == 0.0
-
-
-def test_lowest_max_clock_is_recorded(no_rated_clock):
-    # The start-hot blind spot: the ratio stays 1.0. lowest_max records it, and
-    # the absolute check below is what flags it.
-    m = tel.ThermalMonitor()
-    m.samples = [snapshot([3900.0]), snapshot([3900.0]), snapshot([3900.0])]
-    report = m.report()
-    assert report["clock_ratio"] == 1.0
-    assert report["throttled"] is False
-    assert report["clock_mhz_lowest_max"] == 3900.0
-
-
-def test_report_flags_a_clock_held_down_from_the_start(monkeypatch):
-    """The blind spot: start and end are both low, so the ratio reads 1.0."""
-    monkeypatch.setattr(tel, "rated_max_mhz", lambda: 5100.0)
-    monkeypatch.setattr(tel, "nominal_mhz", lambda: None)
-    m = tel.ThermalMonitor()
-    m.samples = [snapshot([2027.0]), snapshot([2027.0])]
-
-    report = m.report()
-
-    assert report["clock_ratio"] == 1.0, "nothing fell during the cell"
-    assert report["throttled"] is True
-    assert any("40%" in r for r in report["throttle_reasons"])
-    assert report["clock_mhz_rated_max"] == 5100.0
-    assert report["clock_ratio_rated"] == 0.397
-
-
-def test_a_sustained_clock_is_not_throttling(monkeypatch):
-    """Boost decay settles near 3.6 GHz on a 5.1 GHz part; that is not a held-down clock."""
-    monkeypatch.setattr(tel, "rated_max_mhz", lambda: 5100.0)
-    monkeypatch.setattr(tel, "nominal_mhz", lambda: None)
-    m = tel.ThermalMonitor()
-    m.samples = [snapshot([3600.0]), snapshot([3600.0])]
-
-    report = m.report()
-
-    assert report["throttled"] is False
-    assert report["clock_ratio_rated"] == 0.706
-
-
-def test_the_nominal_clock_is_the_line_where_the_kernel_publishes_one(monkeypatch):
-    monkeypatch.setattr(tel, "rated_max_mhz", lambda: 5100.0)
-    monkeypatch.setattr(tel, "nominal_mhz", lambda: 3600.0)
-    m = tel.ThermalMonitor()
-    m.samples = [snapshot([3300.0]), snapshot([3300.0])]
-
-    report = m.report()
-
-    assert report["throttled"] is True
-    assert any("rated to sustain" in r for r in report["throttle_reasons"]), (
-        "3300 is 65% of the rated maximum, so only the nominal clock explains it")
