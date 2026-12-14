@@ -38,7 +38,7 @@ from istari.agent.server import serve
 from istari.agent.stream import TokenSink
 from istari.agent.trace import print_step, summarise_step
 from istari.agent.trajectory import TrajectoryWriter, serving_info
-from istari.agent.validate import Verdict
+from istari.agent.validate import Finding, Verdict
 from istari.bench import fetch as fetch_mod
 from istari.cli import (
     add_capture_args,
@@ -97,8 +97,8 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
 
 
 def _one_line(exc: GitError | ValueError) -> str:
-    """An exception as one line of record-sized text: git's output is multi-line."""
-    return " ".join(str(exc).split())[:MAX_DETAIL_CHARS]
+    """The tail of an exception as one line: git puts the explanation last."""
+    return " ".join(str(exc).split())[-MAX_DETAIL_CHARS:]
 
 
 async def _integrate(queue: MergeQueue, branch: str, verdict: Verdict) -> MergeOutcome | None:
@@ -153,129 +153,154 @@ async def _amain(argv: list[str] | None = None) -> int:
     except (GitError, ValueError) as exc:
         print(f"cannot create a worktree in {root}: {_one_line(exc)}", file=sys.stderr)
         return 2
-    journal = Journal(results_path(f"build-journal-{agent}.jsonl"))
-    await journal.append(JournalEntry(kind="task", agent=agent,
-                                      detail=args.task[:MAX_TASK_CHARS], at=time.time()))
-    print(f"provider={config.provider} model={config.model} agent={agent} branch={branch}", flush=True)
-    print(f"worktree={worktree.path}", flush=True)
-
-    async def sink(step: StepRecord) -> None:
-        print_step(step)
-        await journal.append(JournalEntry(kind="step", agent=agent,
-                                          detail=summarise_step(step), at=time.time()))
-
-    directory = trajectories_dir(args.trajectory)
-    writer: TrajectoryWriter | None = None
-
-    async def build(endpoint: ProviderConfig, on_token: TokenSink | None) -> BuildRun:
-        nonlocal writer
-        model = build_model(endpoint, timeout_s=args.timeout, max_retries=args.retries,
-                             max_tokens=args.max_tokens, temperature=args.temperature)
-        if directory is not None:
-            # Named for the agent rather than the task: a build's trajectory is
-            # read next to its worktree, its journal and its branch.
-            writer = TrajectoryWriter.create(
-                directory, name=f"build-{agent}", task=args.task,
-                provider=endpoint.provider, model=endpoint.model, root=worktree.path,
-                serving=serving_info(base_url=endpoint.base_url, slots=args.slots,
-                                     threads=args.threads, ctx_per_slot=args.ctx_per_slot))
-        return await run_build(model, args.task, worktree.path,
-                               max_steps=args.steps, on_step=sink, on_token=on_token,
-                               trajectory=writer, ctx_per_slot=args.ctx_per_slot,
-                               max_tokens=args.max_tokens)
-
-    # The server is stopped before the tests run: a test command in the worktree
-    # should not be competing with a 6 GB model for RAM.
-    with token_printer(args) as on_token:
-        if weights is not None:
-            async with serve(weights, slots=args.slots, threads=args.threads,
-                             ctx_per_slot=args.ctx_per_slot) as base_url:
-                run = await build(resolve_config("local", config.model, base_url), on_token)
-        else:
-            run = await build(config, on_token)
-
-    test_cmd = shlex.split(args.test_cmd) if args.test_cmd else None
-    # Snapshotted before the tests run: a test command leaves scratch behind, and
-    # the commit must carry the agent's work and nothing else.
-    changed = await changed_paths(worktree.path)
-    # What the commit will take, before anything else runs in the worktree.
-    before = await index_snapshot(worktree.path, changed)
-    verdict = await validate_change(run.artifact, worktree.path, steps=run.steps,
-                                    test_cmd=test_cmd, changed=changed)
-    # And again afterwards: a test command that rewrote a path would put content
-    # into the commit that no finding ever saw. The verdict fails rather than the
-    # commit carrying it.
-    verdict = verdict.with_finding(
-        snapshot_finding(before, await index_snapshot(worktree.path, changed)))
-    print_verdict(run, verdict)
-    if writer is not None:
-        await writer.verdict(verdict)
-        print(f"trajectory: {writer.path}")
-    failed = ", ".join(verdict.failed_names)
-    await journal.append(JournalEntry(
-        kind="verdict", agent=agent, at=time.time(),
-        detail="verdict PASS" if verdict.passed else f"verdict FAIL: {failed}"))
-
-    # A change that failed validation never becomes a commit, so a failed branch
-    # cannot be merged by accident later.
-    detail: str | None = None
-    commit_failed = False
-    if verdict.passed:
-        subject = args.task.strip().splitlines()[0][:MAX_SUBJECT_CHARS]
-        try:
-            sha = await commit_paths(worktree.path, changed, f"istari: {subject}")
-        except (GitError, ValueError) as exc:
-            commit_failed = True
-            detail = f"commit failed: {_one_line(exc)}"
-            print(detail, file=sys.stderr)
-            await journal.append(JournalEntry(kind="verdict", agent=agent, at=time.time(),
-                                              detail=detail))
-        else:
-            print(f"committed {sha[:12]} on {branch}")
-
+    steps_seen: list[StepRecord] = []
+    run: BuildRun | None = None
     outcome: MergeOutcome | None = None
-    # An uncommitted branch has nothing to integrate, so it is not offered: a
-    # queue that merged an empty branch would report success for a change that
-    # was never made.
-    if not args.no_merge and not commit_failed:
-        queue = MergeQueue(root, args.target)
-        outcome = await _integrate(queue, branch, verdict)
-        if queue.last_integration:
-            print(f"integration branch: {queue.last_integration} "
-                  "(read it, then merge it yourself)")
-        if outcome is not None:
-            await journal.append(JournalEntry(kind="merge", agent=agent, at=time.time(),
-                                              detail=f"{outcome.state}: {outcome.detail}"))
-
-    code = exit_code(run, verdict)
-    if commit_failed or (outcome is not None and outcome.state == "failed"):
-        code = 2
-    elif code == 0 and outcome is not None and outcome.state != "merged":
-        code = 1
-
+    detail: str | None = None
     released = False
-    if verdict.passed and outcome is not None and outcome.state == "merged":
-        # Force, because the test command may have left ignored scratch behind
-        # (__pycache__, a virtualenv) and that must not block the cleanup. Every
-        # tracked change is already committed.
-        try:
-            await pool.release(worktree, force=True)
-            released = True
-        except GitError as exc:
-            print(f"could not remove the worktree: {_one_line(exc)}", file=sys.stderr)
-    if not released:
-        print(f"worktree kept at {worktree.path}")
 
-    append_record(
-        results_path(f"build-{config.provider}-{config.model}.jsonl"),
-        BuildRecord(task=args.task, provider=config.provider, model=config.model,
-                    agent=agent, branch=branch, steps=run.steps, artifact=run.artifact,
-                    stopped=run.stopped, error=run.error, verdict=verdict, merge=outcome,
-                    at=time.time(),
-                    kept_at=None if released else os.path.relpath(worktree.path, root),
-                    detail=detail))
+    try:
+        journal = Journal(results_path(f"build-journal-{agent}.jsonl"))
+        await journal.append(JournalEntry(kind="task", agent=agent,
+                                          detail=args.task[:MAX_TASK_CHARS], at=time.time()))
+        print(f"provider={config.provider} model={config.model} agent={agent} branch={branch}",
+              flush=True)
+        print(f"worktree={worktree.path}", flush=True)
 
-    return code
+        async def sink(step: StepRecord) -> None:
+            steps_seen.append(step)
+            print_step(step)
+            await journal.append(JournalEntry(kind="step", agent=agent,
+                                              detail=summarise_step(step), at=time.time()))
+
+        directory = trajectories_dir(args.trajectory)
+        writer: TrajectoryWriter | None = None
+
+        async def build(endpoint: ProviderConfig, on_token: TokenSink | None) -> BuildRun:
+            nonlocal writer
+            model = build_model(endpoint, timeout_s=args.timeout, max_retries=args.retries,
+                                 max_tokens=args.max_tokens, temperature=args.temperature)
+            if directory is not None:
+                # Named for the agent rather than the task: a build's trajectory is
+                # read next to its worktree, its journal and its branch.
+                writer = TrajectoryWriter.create(
+                    directory, name=f"build-{agent}", task=args.task,
+                    provider=endpoint.provider, model=endpoint.model, root=worktree.path,
+                    serving=serving_info(base_url=endpoint.base_url, slots=args.slots,
+                                         threads=args.threads, ctx_per_slot=args.ctx_per_slot))
+            return await run_build(model, args.task, worktree.path,
+                                   max_steps=args.steps, on_step=sink, on_token=on_token,
+                                   trajectory=writer, ctx_per_slot=args.ctx_per_slot,
+                                   max_tokens=args.max_tokens)
+
+        # The server is stopped before the tests run: a test command in the worktree
+        # should not be competing with a 6 GB model for RAM.
+        with token_printer(args) as on_token:
+            if weights is not None:
+                async with serve(weights, slots=args.slots, threads=args.threads,
+                                 ctx_per_slot=args.ctx_per_slot) as base_url:
+                    run = await build(resolve_config("local", config.model, base_url), on_token)
+            else:
+                run = await build(config, on_token)
+        assert run is not None
+
+        test_cmd = shlex.split(args.test_cmd) if args.test_cmd else None
+        # Snapshotted before the tests run: a test command leaves scratch behind, and
+        # the commit must carry the agent's work and nothing else.
+        changed = await changed_paths(worktree.path)
+        # What the commit will take, before anything else runs in the worktree.
+        before = await index_snapshot(worktree.path, changed)
+        verdict = await validate_change(run.artifact, worktree.path, steps=run.steps,
+                                        test_cmd=test_cmd, changed=changed)
+        # And again afterwards: a test command that rewrote a path would put content
+        # into the commit that no finding ever saw. The verdict fails rather than the
+        # commit carrying it.
+        verdict = verdict.with_finding(
+            snapshot_finding(before, await index_snapshot(worktree.path, changed)))
+        print_verdict(run, verdict)
+        if writer is not None:
+            await writer.verdict(verdict)
+            print(f"trajectory: {writer.path}")
+        failed = ", ".join(verdict.failed_names)
+        await journal.append(JournalEntry(
+            kind="verdict", agent=agent, at=time.time(),
+            detail="verdict PASS" if verdict.passed else f"verdict FAIL: {failed}"))
+
+        # A change that failed validation never becomes a commit, so a failed branch
+        # cannot be merged by accident later.
+        commit_failed = False
+        if verdict.passed:
+            subject = args.task.strip().splitlines()[0][:MAX_SUBJECT_CHARS]
+            try:
+                sha = await commit_paths(worktree.path, changed, f"istari: {subject}")
+            except (GitError, ValueError) as exc:
+                commit_failed = True
+                detail = f"commit failed: {_one_line(exc)}"
+                print(detail, file=sys.stderr)
+                await journal.append(JournalEntry(kind="verdict", agent=agent, at=time.time(),
+                                                  detail=detail))
+            else:
+                print(f"committed {sha[:12]} on {branch}")
+
+        # An uncommitted branch has nothing to integrate, so it is not offered: a
+        # queue that merged an empty branch would report success for a change that
+        # was never made.
+        if not args.no_merge and not commit_failed:
+            queue = MergeQueue(root, args.target)
+            outcome = await _integrate(queue, branch, verdict)
+            if queue.last_integration:
+                print(f"integration branch: {queue.last_integration} "
+                      "(read it, then merge it yourself)")
+            if outcome is not None:
+                await journal.append(JournalEntry(kind="merge", agent=agent, at=time.time(),
+                                                  detail=f"{outcome.state}: {outcome.detail}"))
+
+        code = exit_code(run, verdict)
+        if commit_failed or (outcome is not None and outcome.state == "failed"):
+            code = 2
+        elif code == 0 and outcome is not None and outcome.state != "merged":
+            code = 1
+
+        if verdict.passed and outcome is not None and outcome.state == "merged":
+            # Force, because the test command may have left ignored scratch behind
+            # (__pycache__, a virtualenv) and that must not block the cleanup. Every
+            # tracked change is already committed.
+            try:
+                await pool.release(worktree, force=True)
+                released = True
+            except GitError as exc:
+                print(f"could not remove the worktree: {_one_line(exc)}", file=sys.stderr)
+        if not released:
+            print(f"worktree kept at {worktree.path}")
+
+        append_record(
+            results_path(f"build-{config.provider}-{config.model}.jsonl"),
+            BuildRecord(task=args.task, provider=config.provider, model=config.model,
+                        agent=agent, branch=branch, steps=run.steps, artifact=run.artifact,
+                        stopped=run.stopped, error=run.error, verdict=verdict, merge=outcome,
+                        at=time.time(),
+                        kept_at=None if released else os.path.relpath(worktree.path, root),
+                        detail=detail))
+
+        return code
+    except (KeyboardInterrupt, asyncio.CancelledError) as exc:
+        reason = f"interrupted: {type(exc).__name__}"
+        if isinstance(exc, KeyboardInterrupt) and exc.args:
+            reason = f"{reason}: {exc}"
+        print(f"build interrupted; worktree kept at {worktree.path}", file=sys.stderr)
+        append_record(
+            results_path(f"build-{config.provider}-{config.model}.jsonl"),
+            BuildRecord(task=args.task, provider=config.provider, model=config.model,
+                        agent=agent, branch=branch,
+                        steps=run.steps if run is not None else steps_seen,
+                        artifact=run.artifact if run is not None else None,
+                        stopped="error", error=reason,
+                        verdict=Verdict.of([Finding(name="interrupted", passed=False,
+                                                    detail=reason)]),
+                        merge=outcome, at=time.time(),
+                        kept_at=None if released else os.path.relpath(worktree.path, root),
+                        detail=detail or reason))
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:

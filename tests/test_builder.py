@@ -7,6 +7,7 @@ be trusted to describe what it did.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -550,3 +551,38 @@ async def test_the_model_flags_reach_the_model_and_the_run(
 
     assert seen["max_tokens"] == 4096 and seen["temperature"] == 0.7
     assert seen["run"]["max_tokens"] == 4096 and seen["run"]["ctx_per_slot"] == 16384
+
+
+def test_a_git_error_detail_keeps_the_explanatory_tail() -> None:
+    text = "x" * 300 + "\nfinal: fatal: Unable to create '.git/index.lock': File exists."
+    exc = GitError(("commit",), 1, text)
+
+    line = build_cli._one_line(exc)
+
+    assert line.endswith("File exists."), line
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt("stop"), asyncio.CancelledError()])
+async def test_an_interrupted_build_still_writes_a_record(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, interruption: BaseException
+) -> None:
+    repo = init_repo(tmp_path)
+
+    async def interrupted(*args: Any, **kwargs: Any) -> BuildRun:
+        await kwargs["on_step"](ToolResultStep(name="read_file", content='{"ok":true}',
+                                               paths=["a.py"]))
+        raise interruption
+
+    monkeypatch.setattr(build_cli, "run_build", interrupted)
+    with pytest.raises(type(interruption)):
+        await _build(monkeypatch, tmp_path, repo)
+
+    record = _record()
+    assert record.stopped == "error"
+    assert record.error is not None and "interrupted" in record.error
+    assert record.verdict.passed is False
+    assert "interrupted" in record.verdict.findings[0].detail
+    assert len(record.steps) == 1, "the record shows what the run did before it stopped"
+    assert record.merge is None
+    assert record.kept_at == ".worktrees/agent-1"
+    assert (repo / ".worktrees" / "agent-1").exists()
