@@ -53,7 +53,7 @@ run against the live API.
 | opt-in trajectory capture for every front end, with secrets withheld and the withholding recorded | a training run: no SFT, DPO or GRPO has been done |
 | a 78-question set about this repository, with deterministic answer keys and a linter for them | |
 | an evaluation that scores a model on that set: trajectory checks, and a rubric judge for what a key cannot decide | |
-| 743 tests passing (2 more, against the live providers, need `ISTARI_LIVE=1`), CI on 3.13, 3.14 and 3.15, ruff and ty clean | |
+| 744 tests passing (2 more, against the live providers, need `ISTARI_LIVE=1`), CI on 3.13, 3.14 and 3.15, ruff and ty clean | |
 
 ## Install
 
@@ -499,6 +499,11 @@ uv run ty check src tests
 
 `ty` type-checks against Python 3.13, the oldest version this package supports,
 so the result does not depend on which interpreter happens to be active.
+
+The tests mirror the packages: the test for `src/istari/<package>/<module>.py`
+is `tests/<package>/test_<module>.py`, and the fakes, the recorded responses and
+the helpers they share are in `tests/support/`. `tests/test_layout.py` checks
+the layout, so a test filed under the wrong package fails the suite.
 
 The benchmark suite runs against a fake llama-server whose timings are known, so
 it asserts the harness reports what the server did rather than what the client

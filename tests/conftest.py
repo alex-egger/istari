@@ -12,7 +12,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-import stub_server
+
+from tests.support import stub_server
 
 
 @pytest.fixture(autouse=True)
@@ -33,3 +34,13 @@ def llama_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[...,
         monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ['PATH']}")
         return directory
     return install
+
+
+@pytest.fixture(scope="session")
+def repo_root() -> Path:
+    """The repository root, computed here rather than from a test's own path.
+
+    A test that moves into a package directory keeps pointing at the same root;
+    one that worked it out from __file__ would silently move up a level.
+    """
+    return Path(__file__).resolve().parents[1]

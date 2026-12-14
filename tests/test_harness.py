@@ -12,8 +12,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fake_chat import ScriptedChatModel, artifact_call, tool_call
-from gitfixture import init_repo, run_git
 from langchain_core.messages import AIMessage, BaseMessage
 from pydantic import Field, SecretStr
 
@@ -25,6 +23,8 @@ from istari.agent.stream import StreamEvent, Token
 from istari.builder.pipeline import TaskBuild
 from istari.harness import Harness, open_harness
 from istari.swarm.journal import Journal
+from tests.support.fake_chat import ScriptedChatModel, artifact_call, tool_call
+from tests.support.gitfixture import init_repo, run_git
 
 
 def _repo(tmp_path: Path) -> Path:
