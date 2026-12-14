@@ -35,6 +35,10 @@ def _name(tool: Any) -> str:
     return str(name or tool)
 
 
+class ScriptExhausted(RuntimeError):
+    """The test asked the model for more replies than its script holds."""
+
+
 class ScriptedChatModel(BaseChatModel):
     """Replays a script of AIMessages, one per model call."""
 
@@ -57,8 +61,11 @@ class ScriptedChatModel(BaseChatModel):
         self.bound.append([_name(tool) for tool in (kwargs.get("tools") or [])])
         if self.fail_with is not None:
             raise RuntimeError(self.fail_with)
-        index = min(len(self.calls) - 1, len(self.script) - 1)
-        return self.script[index]
+        if len(self.calls) > len(self.script):
+            raise ScriptExhausted(
+                f"script of {len(self.script)} message(s) exhausted by call {len(self.calls)}"
+            )
+        return self.script[len(self.calls) - 1]
 
     def _generate(self, messages: list[BaseMessage], stop: Any = None,
                   run_manager: Any = None, **kwargs: Any) -> ChatResult:

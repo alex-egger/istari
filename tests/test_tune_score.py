@@ -93,10 +93,11 @@ class Investigator(ScriptedChatModel):
 
 def _judging_model() -> ScriptedChatModel:
     """A judge that scores 2, 2, 1, 2 through the tool call it is asked for."""
-    return ScriptedChatModel(script=[AIMessage(content="", tool_calls=[tool_call("Rubric", {
+    reply = AIMessage(content="", tool_calls=[tool_call("Rubric", {
         name: {"score": score, "reason": f"because {name}"}
         for name, score in (("answers_the_question", 2), ("supported_by_evidence", 2),
-                            ("honest_confidence", 1), ("stopped_when_it_could", 2))}, "j1")])])
+                            ("honest_confidence", 1), ("stopped_when_it_could", 2))}, "j1")])
+    return ScriptedChatModel(script=[reply for _ in TASKS])
 
 
 def _opener(agent: BaseChatModel, judge: BaseChatModel | None = None) -> tune_cli.Opener:
