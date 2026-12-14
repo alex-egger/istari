@@ -22,12 +22,26 @@ import httpx
 import psutil
 import pytest
 
+from istari.bench import server as server_mod
 from istari.bench.server import LlamaServer, ServerConfig, default_threads, free_port
 from tests.support import stub_server
 
 
 def cfg(**kw: Any) -> ServerConfig:
     return replace(ServerConfig(model=Path("/tmp/m.gguf"), port=9999), **kw)
+
+
+def test_server_for_threads_config_through():
+    # Regression: server_for once called free_port() without importing it,
+    # which only surfaced at call time, not at import time.
+    server = server_mod.server_for(Path("/tmp/m.gguf"), slots=2, threads=8,
+                                  ctx_per_slot=2048, kv_quant="q8_0", flash_attn="off")
+    argv = server.cfg.argv()
+    assert argv[argv.index("-np") + 1] == "2"
+    assert argv[argv.index("-c") + 1] == "4096"
+    assert argv[argv.index("-t") + 1] == "8"
+    assert argv[argv.index("-ctk") + 1] == "q8_0"
+    assert argv[argv.index("-fa") + 1] == "off"
 
 
 def test_total_context_is_slots_times_per_slot():
