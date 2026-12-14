@@ -108,14 +108,25 @@ def token_printer(args: argparse.Namespace, *,
     return StreamPrinter(label=label) if args.stream else nullcontext(None)
 
 
+def verdict_lines(run: Run, verdict: Verdict) -> list[str]:
+    """Why the run stopped and what the validator decided, as the lines a terminal shows.
+
+    The first line is blank: a verdict is set apart from the steps above it. A
+    caller that labels its lines drops that one.
+    """
+    lines = ["", f"stopped: {run.stopped}"]
+    if run.error:
+        lines.append(f"  {run.error}")
+    lines += [f"  {'PASS' if finding.passed else 'FAIL'}  {finding.name:<20} {finding.detail}"
+              for finding in verdict.findings]
+    lines.append(f"verdict: {'PASS' if verdict.passed else 'FAIL'}")
+    return lines
+
+
 def print_verdict(run: Run, verdict: Verdict) -> None:
     """Why the run stopped, and what the validator decided."""
-    print(f"\nstopped: {run.stopped}")
-    if run.error:
-        print(f"  {run.error}")
-    for finding in verdict.findings:
-        print(f"  {'PASS' if finding.passed else 'FAIL'}  {finding.name:<20} {finding.detail}")
-    print(f"verdict: {'PASS' if verdict.passed else 'FAIL'}")
+    for line in verdict_lines(run, verdict):
+        print(line)
 
 
 def exit_code(run: Run, verdict: Verdict) -> int:

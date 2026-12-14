@@ -12,6 +12,8 @@ there is nothing to gain from a second process here either.
 
 from __future__ import annotations
 
+import time
+import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -35,6 +37,16 @@ from istari.agent.trajectory import TrajectoryWriter, serving_info
 from istari.agent.validate import Verdict, validate_artifact
 from istari.bench import fetch as fetch_mod
 from istari.bench.server import default_threads
+from istari.builder.charter import BUILDER_CHARTER
+from istari.builder.pipeline import (
+    BuildPipeline,
+    BuildSpec,
+    Session,
+    TaskBuild,
+    TaskLine,
+    outcome_of,
+)
+from istari.builder.react import BUILDER_SCHEMA_TOKENS
 from istari.swarm.journal import Journal
 from istari.swarm.scheduler import (
     DEFAULT_SCHEMA_TOKENS,
@@ -43,6 +55,7 @@ from istari.swarm.scheduler import (
     Task,
     TaskResult,
 )
+from istari.swarm.worktrees import WorktreePool
 from istari.tokens import DEFAULT_MAX_TOKENS
 
 StepSink = Callable[[StepRecord], Awaitable[None] | None]
@@ -89,6 +102,20 @@ class SwarmResult:
     runs: dict[str, AgentRun]
     verdicts: dict[str, Verdict]
     trajectories: dict[str, Path] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class BuildSwarmResult:
+    """Every finished build, with the record behind it and the branch they went into.
+
+    integration is None when nothing was integrated - no task passed, or the
+    caller asked for no merge - and is otherwise the branch to read and merge.
+    A task that failed before it had a record has no entry in builds.
+    """
+
+    results: list[TaskResult]
+    builds: dict[str, TaskBuild]
+    integration: str | None
 
 
 class HarnessLike(Protocol):
@@ -226,6 +253,89 @@ class Harness:
         results = await scheduler.run(runner, on_start=on_start, on_finish=on_finish)
         return SwarmResult(results=results, runs=runs, verdicts=verdicts,
                           trajectories=trajectories)
+
+
+    async def build_swarm(self, tasks: Sequence[str], *, ids: Sequence[str] | None = None,
+                          target: str = "main", worktrees: Path | None = None,
+                          test_cmd: Sequence[str] | None = None, merge: bool = True,
+                          on_step: TaskStepSink | None = None,
+                          on_token: TaskTokenSink | None = None,
+                          on_line: TaskLine | None = None,
+                          on_start: StartSink | None = None,
+                          on_finish: FinishSink | None = None) -> BuildSwarmResult:
+        """Change the repository once per task, `slots` at a time, and integrate what passes.
+
+        Every task is the task `istari build` runs: its own worktree cut from
+        target, its own verdict against git, its own commit and its own record.
+        What is shared is the model, the suite - one run at a time, so the agents
+        still generating are not starved of the machine - and one integration
+        branch, which a passing change is merged into as soon as it is ready and
+        which the suite runs against after every merge. A merge the suite fails
+        is taken back off that branch, and the next change is integrated onto a
+        tree that passed.
+
+        ids names the tasks; without them they are task-1, task-2 and so on, and
+        each task's agent, branch and worktree are named after its id. A task the
+        scheduler refuses - one whose prompt, charter and scratchpad cannot fit a
+        slot, or an id used twice - raises before anything runs, because
+        discovering it as a context overflow halfway through is the expensive way
+        to learn it. The batch is admitted as a whole, so a refusal leaves none of
+        it queued, journalled or branched.
+
+        on_line is given each line a build has to say - its verdict, its commit,
+        what the queue did with it, where its worktree was kept - labelled by
+        task. Nothing is printed without it.
+        """
+        names = (list(ids) if ids is not None
+                 else [f"task-{index + 1}" for index in range(len(tasks))])
+        if len(names) != len(tasks):
+            raise ValueError(f"{len(names)} ids for {len(tasks)} tasks")
+        # What a slot holds before the transcript starts: the builder's own
+        # schemas, which cost more than the investigator's, and the output this
+        # run's calls may produce.
+        scheduler = Scheduler(slots=self.slots, ctx_per_slot=self.ctx_per_slot,
+                              charter=BUILDER_CHARTER,
+                              overhead_tokens=BUILDER_SCHEMA_TOKENS + self.max_tokens,
+                              journal=self.journal)
+        await scheduler.submit_many([Task(id=name, prompt=prompt, root=str(self.root))
+                                     for name, prompt in zip(names, tasks, strict=True)])
+
+        spec = BuildSpec(provider=self.config.provider, model=self.config.model,
+                         steps=self.steps, ctx_per_slot=self.ctx_per_slot,
+                         max_tokens=self.max_tokens, checkpoint=self.checkpoint,
+                         slots=self.slots, threads=self.threads, test_cmd=test_cmd,
+                         merge=merge, trajectories=self.trajectories, deny=self.deny)
+
+        @asynccontextmanager
+        async def model(task: Task) -> AsyncGenerator[Session]:
+            """The one model this harness was opened with, watched by this task's sink."""
+            yield Session(model=self.model, base_url=self.config.base_url,
+                          on_token=_tagged(on_token, task.id))
+
+        # Unique per run whatever the clock says: two swarms started in the same
+        # second must not ask git for the same branch.
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        run_id = uuid.uuid4().hex[:8]
+        pipeline = BuildPipeline(
+            self.root, spec, model=model, target=target,
+            pool=WorktreePool(self.root, base=worktrees), persistent=True,
+            journal=self.journal, on_step=on_step, say=on_line, err=on_line,
+            name=lambda task: f"builder-{task.id}-{stamp}-{run_id}", announce=False)
+        builds: dict[str, TaskBuild] = {}
+
+        async def runner(task: Task) -> Outcome:
+            """One builder: worktree, change, verdict, commit, integration, record."""
+            build = await pipeline.run_task(task)
+            builds[task.id] = build
+            return outcome_of(build)
+
+        try:
+            results = await scheduler.run(runner, on_start=on_start, on_finish=on_finish)
+        finally:
+            # The integration worktree is scratch and goes whatever happened; the
+            # branch it built is the record, and stays.
+            integration = await pipeline.finish()
+        return BuildSwarmResult(results=results, builds=builds, integration=integration)
 
 
 @asynccontextmanager

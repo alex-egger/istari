@@ -2,9 +2,10 @@
 
 The scheduler keeps four slots busy on one server and refuses work that will not
 fit in a slot. Worktrees, the merge queue and the journal are implemented and
-tested against real git repositories. What is still missing is the piece that
-ties them together for builders: a swarm task that acquires a worktree, runs the
-builder in it, and submits the branch to the merge queue.
+tested against real git repositories. The piece that ties them together for
+builders is istari.builder.pipeline: one task acquires a worktree, runs the
+builder in it, and offers its branch to the merge queue, and `istari swarm
+--build` runs that once per task.
 """
 
 from .git import GitError, GitTimeout, changed_paths, commit_paths, git, ref_exists

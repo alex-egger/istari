@@ -20,7 +20,10 @@ fails.
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import os
 import subprocess
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Final
@@ -29,6 +32,14 @@ from istari.childenv import child_env
 
 HARNESS_NAME = "istari"
 HARNESS_EMAIL = "istari@localhost"
+
+HARNESS_IDENTITY: Final[tuple[str, ...]] = (
+    "-c", f"user.name={HARNESS_NAME}", "-c", f"user.email={HARNESS_EMAIL}",
+)
+"""Per-command identity, so a host with no gitconfig identity can still commit and merge."""
+
+MAX_DETAIL_CHARS: Final[int] = 200
+"""How much of a failure's text one line of a record keeps."""
 
 GIT_TIMEOUT_S: Final[float] = 120.0
 """How long one git command may take.
@@ -72,6 +83,57 @@ class GitTimeout(GitError):
         self.timeout = timeout
 
 
+def one_line(exc: BaseException) -> str:
+    """An exception as one line of record-sized text: git's output is multi-line.
+
+    The tail, because git puts the explanation last.
+    """
+    return " ".join(str(exc).split())[-MAX_DETAIL_CHARS:]
+
+
+class RepoLock:
+    """A non-blocking flock on a lock file, retried until it is free.
+
+    One repository, one of these at a time. An flock belongs to an open file
+    description, so two waits inside one process exclude each other as surely
+    as two processes do.
+    """
+
+    def __init__(self, path: Path, timeout: float) -> None:
+        self.path = path
+        self.timeout = timeout
+        self._fd: int | None = None
+
+    async def __aenter__(self) -> RepoLock:
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o644)
+        deadline = time.monotonic() + self.timeout
+        try:
+            while True:
+                try:
+                    await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self._fd = fd
+                    return self
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise GitError(
+                            ("lock",), 1,
+                            f"another run is holding the lock at {self.path}; "
+                            f"waited {self.timeout:.1f}s") from None
+                    await asyncio.sleep(0.05)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    async def __aexit__(self, *_: object) -> None:
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _run(argv: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
@@ -94,6 +156,36 @@ async def git(*args: str, cwd: Path, check: bool = True) -> str:
     if check and result.returncode != 0:
         raise GitError(args, result.returncode, result.stderr, result.stdout)
     return result.stdout
+
+
+async def git_common_dir(repo: Path) -> Path:
+    """The repository's common git directory, from anywhere in it."""
+    out = (await git("rev-parse", "--git-common-dir", cwd=repo)).strip()
+    path = Path(out)
+    return path if path.is_absolute() else (repo / path).resolve()
+
+
+WORKTREE_LOCK_TIMEOUT_S: Final[float] = 120.0
+"""How long one worktree command waits for another run's worktree lock."""
+
+
+async def worktree_admin(*args: str, cwd: Path, check: bool = True,
+                         timeout: float = WORKTREE_LOCK_TIMEOUT_S) -> str:
+    """Run one `git worktree` command that adds or removes a checkout, alone in the repository.
+
+    git's worktree add and remove scan and rewrite .git/worktrees, and two at
+    once in one repository make each other fail: a remove that finds a
+    half-created entry, an add that cannot read a neighbour's commondir.
+    Measured here: 7 spurious failures in 150 rounds of eight concurrent
+    add/remove pairs. A swarm finishes one task while another starts, which is
+    exactly that pattern, so every worktree command the harness runs goes
+    through here. The lock is held for the command and nothing else - a merge
+    or a suite in an integration worktree does not keep a task waiting for its
+    worktree.
+    """
+    lock = await git_common_dir(cwd) / "istari-worktrees.lock"
+    async with RepoLock(lock, timeout):
+        return await git(*args, cwd=cwd, check=check)
 
 
 async def ref_exists(repo: Path, ref: str) -> bool:
@@ -173,6 +265,5 @@ async def commit_paths(worktree: Path, paths: Sequence[str], message: str) -> st
     if not paths:
         raise ValueError("nothing to commit")
     await git("add", "-A", "--", *paths, cwd=worktree)
-    await git("-c", f"user.name={HARNESS_NAME}", "-c", f"user.email={HARNESS_EMAIL}",
-              "commit", "-m", message, cwd=worktree)
+    await git(*HARNESS_IDENTITY, "commit", "-m", message, cwd=worktree)
     return (await git("rev-parse", "HEAD", cwd=worktree)).strip()

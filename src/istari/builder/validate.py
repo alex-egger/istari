@@ -17,21 +17,32 @@ import asyncio
 import posixpath
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from istari.agent.grounding import ReadEvidence
 from istari.agent.schema import StepRecord, ToolResultStep
 from istari.agent.validate import NO_ARTIFACT, Finding, Verdict, validate_fields
 from istari.childenv import child_env
 from istari.swarm.git import changed_paths, head_paths, index_drift
+from istari.swarm.merge import TestRunner
 
 from .schema import ChangeArtifact
 
 MAX_OUTPUT_CHARS = 500
 
+DEFAULT_TEST_TIMEOUT_S: Final[float] = 600.0
+"""How long one run of the test command may take.
+
+Sized for a suite of a few thousand tests on a machine that is also serving a
+model. How long a suite takes while four agents are generating has not been
+measured here, so this is the single builder's number and not a swarm's.
+"""
+
+__all__ = ["DEFAULT_TEST_TIMEOUT_S", "TestRunner"]
+
 
 async def run_command(command: Sequence[str], cwd: Path, *,
-                      timeout: float = 600.0) -> tuple[bool, str]:
+                      timeout: float = DEFAULT_TEST_TIMEOUT_S) -> tuple[bool, str]:
     """Run one fixed command in cwd; return (passed, tail of its output).
 
     argv, never a shell string: the command comes from the operator, and a
@@ -113,10 +124,16 @@ async def changed_were_read(changed: Sequence[str], steps: Sequence[StepRecord],
                    detail="every changed path is new" if changed else "no path was changed")
 
 
+def _tests_finding(passed: bool, tail: str) -> Finding:
+    return Finding(name="tests_pass", passed=passed,
+                   detail="command exited 0" if passed else tail)
+
+
 async def validate_change(artifact: ChangeArtifact | Mapping[str, Any] | None, worktree: Path, *,
                           steps: Sequence[StepRecord], test_cmd: Sequence[str] | None = None,
-                          timeout: float = 600.0,
-                          changed: Sequence[str] | None = None) -> Verdict:
+                          timeout: float = DEFAULT_TEST_TIMEOUT_S,
+                          changed: Sequence[str] | None = None,
+                          tests: TestRunner | None = None) -> Verdict:
     """Check a change against the worktree, git, the run's steps, and optionally a test command.
 
     steps are required: a verdict that could not check what the run actually
@@ -126,6 +143,10 @@ async def validate_change(artifact: ChangeArtifact | Mapping[str, Any] | None, w
     the snapshot it is going to commit, so the verdict and the commit can never
     disagree about what the change was - and neither can see the scratch a test
     run leaves behind.
+
+    tests runs the test command in place of test_cmd: it is given the worktree
+    and returns whether it passed and the tail of its output. A swarm passes one
+    that keeps a single suite at a time while its agents are still generating.
     """
     if artifact is None:
         return Verdict(passed=False, findings=[NO_ARTIFACT])
@@ -155,9 +176,9 @@ async def validate_change(artifact: ChangeArtifact | Mapping[str, Any] | None, w
 
     findings.append(await changed_were_read(paths, steps, worktree))
 
-    if test_cmd is not None:
-        passed, tail = await run_command(test_cmd, worktree, timeout=timeout)
-        findings.append(Finding(name="tests_pass", passed=passed,
-                                detail="command exited 0" if passed else tail))
+    if tests is not None:
+        findings.append(_tests_finding(*await tests(worktree)))
+    elif test_cmd is not None:
+        findings.append(_tests_finding(*await run_command(test_cmd, worktree, timeout=timeout)))
 
     return Verdict.of(findings)

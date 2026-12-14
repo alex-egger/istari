@@ -529,6 +529,26 @@ async def test_a_test_command_that_rewrites_the_change_is_not_committed(
     assert record.merge is not None and record.merge.state == "rejected"
 
 
+async def test_the_single_build_runs_the_suite_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo = init_repo(tmp_path)
+    log = tmp_path / "suite.log"
+    script = tmp_path / "suite.py"
+    script.write_text(
+        "import pathlib, sys\n"
+        "with pathlib.Path(sys.argv[1]).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write('ran\\n')\n", encoding="utf-8")
+
+    code = await _build(monkeypatch, tmp_path, repo,
+                        "--test-cmd", f"{sys.executable} {script} {log}")
+
+    assert code == 0
+    assert log.read_text(encoding="utf-8").split() == ["ran"], (
+        "the merged tree is the tree the verdict tested; a second run would only cost a "
+        "second suite")
+
+
 async def test_a_commit_that_cannot_be_made_is_exit_2_and_still_recorded(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

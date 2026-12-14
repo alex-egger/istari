@@ -73,8 +73,12 @@ def test_the_tui_does_not_start_without_a_model(
 
 def test_checkpointing_is_off_unless_a_run_asks_for_it() -> None:
     """The default is a measured decision: the slice did not show a gain, so it stays off."""
-    plain = [agent_cli._parse(["ask", "a question"])]
-    asked = [agent_cli._parse(["ask", "a question", "--checkpoint"])]
+    plain = [agent_cli._parse(["ask", "a question"]),
+             build_cli._parse(["a change"]),
+             swarm_cli._parse(["q1", "q2"])]
+    asked = [agent_cli._parse(["ask", "a question", "--checkpoint"]),
+             build_cli._parse(["a change", "--checkpoint"]),
+             swarm_cli._parse(["q1", "q2", "--checkpoint"])]
 
     assert all(args.checkpoint is False for args in plain)
     assert all(args.checkpoint is True for args in asked)

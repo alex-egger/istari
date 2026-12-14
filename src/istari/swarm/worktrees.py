@@ -15,7 +15,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .git import GitError, git, ref_exists
+from .git import GitError, ref_exists, worktree_admin
 
 
 class Worktree(BaseModel):
@@ -56,7 +56,8 @@ class WorktreePool:
         if path.exists():
             raise ValueError(f"{path} already exists; refusing to reuse a worktree")
         self.base.mkdir(parents=True, exist_ok=True)
-        await git("worktree", "add", "-b", branch, str(path), base_ref, cwd=self.repo)
+        await worktree_admin("worktree", "add", "-b", branch, str(path), base_ref,
+                             cwd=self.repo)
         return Worktree(agent=agent, branch=branch, path=path)
 
     async def release(self, worktree: Worktree, *, force: bool = False) -> None:
@@ -70,7 +71,7 @@ class WorktreePool:
         if force:
             args.append("--force")
         try:
-            await git(*args, cwd=self.repo)
+            await worktree_admin(*args, cwd=self.repo)
         except GitError as exc:
             raise GitError(args, exc.returncode,
                            f"{exc.stderr.strip()} (pass force=True to discard the changes)"

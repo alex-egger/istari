@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Final
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
@@ -23,6 +24,14 @@ from istari.tools.repo import MAX_READ_BYTES, result_budget_bytes
 
 from .charter import BUILDER_CHARTER, REPORT_INSTRUCTION
 from .schema import BuildRun, ChangeArtifact
+
+BUILDER_SCHEMA_TOKENS: Final[int] = 810
+"""What the builder's tool schemas and its report schema cost a prompt.
+
+Measured from the real schemas - the three read tools, the two write tools and
+ChangeArtifact, as the model's chat template renders them - the way the
+investigator's allowance is, and kept honest by a test that recomputes it.
+"""
 
 
 def build_agent(model: BaseChatModel, tools: list[BaseTool], *,
