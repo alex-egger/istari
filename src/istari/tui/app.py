@@ -9,16 +9,25 @@ memory.
 Nothing here runs an agent: the panes render what the harness reports. That is
 what lets the whole app be tested against a fake harness, with no model, no
 server and no terminal.
+
+Two rules keep a pane cheap. A step is one line, cut at the pane's edge rather
+than wrapped, so a long result cannot turn the log into a column of JSON. And a
+widget is touched only when what it shows has changed, on a timer that reads as
+fast as a person does: a model that writes faster than a reader follows costs
+nothing, and neither does a clock that is not running.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -38,9 +47,10 @@ from textual.widgets import (
 
 from istari.agent.schema import StepRecord
 from istari.agent.stream import CallFinished, CallStarted, StreamEvent, Token
-from istari.agent.trace import format_step
 from istari.harness import HarnessLike
 from istari.swarm.scheduler import Task, TaskResult
+
+from . import render
 
 HarnessOpener = Callable[[], AbstractAsyncContextManager[HarnessLike]]
 
@@ -52,15 +62,21 @@ LIVE_INTERVAL_S = 0.1
 LIVE_CHARS = 160
 """How much of a model call's output a live line holds: its end, which is what is arriving."""
 
+LOG_LINES = 2_000
+"""How many lines a log keeps.
+
+A swarm of seventy-eight tasks writes thousands, and a log that only grows
+pays for every line it holds, every time it is repainted.
+"""
+
 
 @dataclass(slots=True)
 class ModelLine:
     """What one agent's model call has shown so far, as one line of text.
 
-    A piece of output is appended here and the pane asks for the line a few
-    times a second. A model that writes faster than a reader follows then costs
-    nothing extra, and a widget that is not touched is a widget that costs
-    nothing.
+    Only the end of the output is kept, because the end is what is arriving and
+    what a reader follows. A report of two thousand characters then costs the
+    same per piece as one of twenty.
     """
 
     started: float | None = None
@@ -75,38 +91,115 @@ class ModelLine:
                 self.started = None
                 if event.tool is not None:
                     self.tool, self.text = event.tool, ""
-                self.text += event.text
+                self.text = (self.text + event.text)[-LIVE_CHARS:]
             case CallFinished():
                 self.started = None
 
     def __str__(self) -> str:
         if self.started is not None:
             return f"calling the model  {time.monotonic() - self.started:.1f}s"
-        return " ".join(f"{self.tool} {self.text}".split())[-LIVE_CHARS:]
+        return " ".join(f"{self.tool} {self.text}".split())
 
 
-def _repaint(widget: Static, render: Callable[[], str]) -> Callable[[], None]:
-    """A timer callback that repaints a widget from its lines, and only when they have changed."""
-    shown = ""
+_SUMMARY = re.compile(r'"summary"\s*:\s*"((?:[^"\\]|\\.)*)(")')
+_SUMMARY_OPEN = re.compile(r'"summary"\s*:\s*"')
 
-    def tick() -> None:
-        nonlocal shown
-        text = render()
-        if text != shown:
-            shown = text
-            widget.update(text)
 
-    return tick
+class ReportDraft:
+    """The report a model is writing, as far as it has got.
+
+    The answer pane is where a reader looks, and a pane that stays empty until
+    the run ends says nothing while the model is writing the very thing it is
+    for. The pieces of a report call are fragments of its arguments, so the
+    summary is pulled out of them as they arrive and shown while it is still
+    being written; the validated artifact replaces it when the run ends.
+    """
+
+    def __init__(self) -> None:
+        self._text = ""
+        self._open = False
+
+    def __call__(self, event: StreamEvent) -> None:
+        match event:
+            case CallStarted():
+                self._text, self._open = "", True
+            case CallFinished():
+                self._open = False
+            case Token() if event.tool is not None:
+                # A call opens, and whatever came before it was not the report.
+                self._text = event.text
+            case Token():
+                self._text += event.text
+
+    def writing(self) -> bool:
+        """Whether a report is being written right now."""
+        return self._open and self.summary() is not None
+
+    def summary(self) -> str | None:
+        """The summary as far as it has been written, or None when this is not a report."""
+        whole = _SUMMARY.search(self._text)
+        if whole:
+            return json.loads(f'"{whole.group(1)}"')
+        opening = _SUMMARY_OPEN.search(self._text)
+        if opening is None:
+            return None
+        partial = self._text[opening.end():]
+        try:
+            return json.loads(f'"{partial}"')
+        except ValueError:  # a piece that ended inside an escape
+            return partial
+
+
+@dataclass(slots=True)
+class RunClock:
+    """What the status line says about a run in flight: its model, its calls, its clock."""
+
+    model: str = ""
+    calls: int = 0
+    started: float = field(default_factory=time.monotonic)
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.started
+
+    def __call__(self) -> Text:
+        return render.status(self.model, calls=self.calls, seconds=self.elapsed())
+
+
+class Repaint:
+    """A timer callback that touches a widget only when what it would show has changed."""
+
+    def __init__(self, widget: Static, render_line: Callable[[], str | Text]) -> None:
+        self._widget = widget
+        self._render = render_line
+        self._shown: str | Text = ""
+
+    def __call__(self) -> None:
+        text = self._render()
+        if text != self._shown:
+            self._shown = text
+            self._widget.update(text)
+
+
+def _write(log: RichLog, text: Text) -> None:
+    """One line into a log, cut at the pane's edge rather than wrapped."""
+    log.write(text, width=max(1, log.scrollable_content_region.width))
 
 
 class AgentPane(Vertical):
     """One question at a time: the transcript, the answer, and a prompt."""
 
     def compose(self) -> ComposeResult:
-        yield Static("ask a question about this repository", id="agent-status")
-        yield Static("", id="agent-live")
-        yield RichLog(id="agent-log", wrap=True, markup=False, highlight=False)
-        yield Static("", id="agent-answer")
+        # markup=False everywhere a pane shows text: a model's "[1]" is a citation
+        # and "[task-1]" is a label, and neither is a style.
+        yield Static("ask a question about this repository", id="agent-status", markup=False)
+        yield Static("", id="agent-live", markup=False)
+        log = RichLog(id="agent-log", wrap=True, markup=False, highlight=False,
+                      max_lines=LOG_LINES)
+        log.border_title = "steps"
+        yield log
+        answer = Static(render.draft(None), id="agent-answer", markup=False)
+        answer.border_title = "answer"
+        yield answer
         yield Input(placeholder="Ask about this repository, then press enter",
                     id="agent-input")
 
@@ -127,62 +220,85 @@ class AgentPane(Vertical):
         log = self.query_one("#agent-log", RichLog)
         status = self.query_one("#agent-status", Static)
         answer = self.query_one("#agent-answer", Static)
-        answer.update("")
-        log.write(f"> {task}")
-        status.update("starting...")
+        live = self.query_one("#agent-live", Static)
+        answer.update(render.draft(None))
+        _write(log, render.question(task))
+        status.update("starting the model...")
 
         try:
             harness = await self.istari.harness()
         except SystemExit as exc:  # a missing manifest is a message, not a crash
             status.update(f"cannot start: {exc}")
-            log.write(f"cannot start: {exc}")
+            _write(log, Text(f"cannot start: {exc}", style=render.BAD))
             return
-        status.update("running...")
+
+        line, draft = ModelLine(), ReportDraft()
+        clock = RunClock(model=harness.config.model)
+
+        # One timer for everything a run in flight shows: the model's own line,
+        # the clock above it, and the report as it is written. The live line is
+        # what a prefill looks like when it is not a hang - a clock until the
+        # first piece arrives, then the pieces themselves. The report is the one
+        # call whose pieces are not shown here: the answer pane is showing them.
+        paints = (Repaint(live, lambda: "writing the report" if draft.writing() else str(line)),
+                  Repaint(status, clock),
+                  Repaint(answer, lambda: render.draft(draft.summary())))
+
+        def tick() -> None:
+            for paint in paints:
+                paint()
+
+        def on_token(event: StreamEvent) -> None:
+            if isinstance(event, CallStarted):
+                clock.calls += 1
+            line(event)
+            draft(event)
 
         def emit(step: StepRecord) -> None:
-            log.write(format_step(step))
+            for text in render.step_lines(step):
+                _write(log, text)
 
-        # The live line is what a prefill looks like when it is not a hang: a
-        # clock until the first piece arrives, then the pieces themselves.
-        live = self.query_one("#agent-live", Static)
-        line = ModelLine()
-        timer = self.set_interval(LIVE_INTERVAL_S, _repaint(live, lambda: str(line)))
+        timer = self.set_interval(LIVE_INTERVAL_S, tick)
         try:
-            result = await harness.ask(task, on_step=emit, on_token=line)
+            result = await harness.ask(task, on_step=emit, on_token=on_token)
         except Exception as exc:  # a server that died is a message, not a crash
             status.update(f"failed: {exc}")
-            log.write(f"failed: {exc}")
+            answer.update(Text(str(exc), style=render.BAD))
+            _write(log, Text(f"failed: {exc}", style=render.BAD))
             return
         finally:
             timer.stop()
             live.update("")
 
-        log.write(f"stopped: {result.run.stopped}")
+        _write(log, render.stopped(result.run.stopped, result.run.error))
         for finding in result.verdict.findings:
-            log.write(f"  {'PASS' if finding.passed else 'FAIL'}  {finding.name}: {finding.detail}")
-        status.update(f"stopped: {result.run.stopped}   "
-                      f"verdict: {'PASS' if result.verdict.passed else 'FAIL'}")
+            _write(log, render.finding(finding))
+        status.update(render.finished(clock.model, result.run.stopped, result.verdict.passed,
+                                      calls=clock.calls, seconds=clock.elapsed()))
         if result.run.artifact is not None:
-            answer.update(result.run.artifact.summary)
+            answer.update(render.artifact(result.run.artifact))
         else:
-            answer.update(result.run.error or "no artifact was returned")
+            answer.update(Text(result.run.error or "no artifact was returned", style=render.BAD))
 
 
 class SwarmPane(Vertical):
     """Several questions at once: what the scheduler did with each of them."""
 
     def compose(self) -> ComposeResult:
-        yield Static("one task per line", id="swarm-status")
+        yield Static("one task per line", id="swarm-status", markup=False)
         yield TextArea(id="swarm-tasks")
         yield Button("Run", id="swarm-run", variant="primary")
         yield DataTable(id="swarm-table")
-        yield Static("", id="swarm-live")
-        yield RichLog(id="swarm-log", wrap=True, markup=False, highlight=False)
+        yield Static("", id="swarm-live", markup=False)
+        log = RichLog(id="swarm-log", wrap=True, markup=False, highlight=False,
+                      max_lines=LOG_LINES)
+        log.border_title = "steps"
+        yield log
 
     def on_mount(self) -> None:
-        self.query_one("#swarm-table", DataTable).add_columns("task", "state", "verdict",
-                                                               "question")
-        self._rows: dict[str, tuple[str, str, str]] = {}
+        table = self.query_one("#swarm-table", DataTable)
+        _, self._state, self._verdict, _ = table.add_columns("task", "state", "verdict",
+                                                             "question")
 
     @property
     def istari(self) -> IstariApp:
@@ -197,12 +313,6 @@ class SwarmPane(Vertical):
     def start(self) -> None:
         self.run_worker(self._run(), group=TASK_GROUP, exclusive=True)
 
-    def _refresh(self) -> None:
-        table = self.query_one("#swarm-table", DataTable)
-        table.clear()
-        for task_id, (state, verdict, question) in self._rows.items():
-            table.add_row(task_id, state, verdict, question[:60])
-
     async def _run(self) -> None:
         status = self.query_one("#swarm-status", Static)
         text = self.query_one("#swarm-tasks", TextArea).text
@@ -212,35 +322,36 @@ class SwarmPane(Vertical):
             return
 
         log = self.query_one("#swarm-log", RichLog)
-        self._rows = {f"task-{index}": ("pending", "", task)
-                      for index, task in enumerate(tasks, start=1)}
-        self._refresh()
-        status.update("starting...")
+        table = self.query_one("#swarm-table", DataTable)
+        # A row is added once and then updated in place. Clearing the table and
+        # adding every row again on each event was quadratic: seventy-eight
+        # tasks cost 12,324 rows to show 78.
+        table.clear()
+        ids = [f"task-{index}" for index in range(1, len(tasks) + 1)]
+        states = dict.fromkeys(ids, "pending")
+        for task_id, prompt in zip(ids, tasks, strict=True):
+            table.add_row(task_id, render.state("pending"), "", prompt[:60], key=task_id)
+        status.update(f"starting {len(tasks)} tasks...")
 
         try:
             harness = await self.istari.harness()
         except SystemExit as exc:
             status.update(f"cannot start: {exc}")
-            log.write(f"cannot start: {exc}")
+            _write(log, Text(f"cannot start: {exc}", style=render.BAD))
             return
         status.update(f"running {len(tasks)} tasks...")
 
         def on_step(task_id: str, step: StepRecord) -> None:
-            log.write(format_step(step, label=f"[{task_id}] "))
+            for line in render.step_lines(step, label=f"[{task_id}] "):
+                _write(log, line)
 
         def on_start(task: Task) -> None:
-            _, verdict, question = self._rows[task.id]
-            self._rows[task.id] = ("running", verdict, question)
-            self._refresh()
-
-        def on_finish(result: TaskResult) -> None:
-            self._rows[result.task.id] = (result.task.state, "", result.task.prompt)
-            self._refresh()
+            states[task.id] = "running"
+            table.update_cell(task.id, self._state, render.state("running"))
 
         # One line per task, each repainted with what that task's model is
         # doing: a swarm's agents interleave, and one report cut by another is
-        # unreadable.
-        live = self.query_one("#swarm-live", Static)
+        # unreadable. A task that has finished is not doing anything.
         lines: dict[str, ModelLine] = {}
 
         def on_token(task_id: str, event: StreamEvent) -> None:
@@ -249,20 +360,30 @@ class SwarmPane(Vertical):
                 line = lines[task_id] = ModelLine()
             line(event)
 
-        def render() -> str:
+        def show() -> str:
             return "\n".join(f"[{task_id}] {line}" for task_id, line in lines.items())
 
-        timer = self.set_interval(LIVE_INTERVAL_S, _repaint(live, render))
+        finished = 0
+
+        def on_finish(result: TaskResult) -> None:
+            nonlocal finished
+            finished += 1
+            states[result.task.id] = result.task.state
+            table.update_cell(result.task.id, self._state, render.state(result.task.state))
+            lines.pop(result.task.id, None)
+            status.update(f"running {len(tasks)} tasks  ·  {finished} finished")
+
+        live = self.query_one("#swarm-live", Static)
+        timer = self.set_interval(LIVE_INTERVAL_S, Repaint(live, show))
         try:
             outcome = await harness.swarm(tasks, on_step=on_step, on_token=on_token,
                                           on_start=on_start, on_finish=on_finish)
         except Exception as exc:  # a server that died is a message, not a crash
-            for task_id, (state, verdict, question) in list(self._rows.items()):
-                if state == "running":
-                    self._rows[task_id] = ("failed", verdict, question)
-            self._refresh()
+            for task_id, value in states.items():
+                if value == "running":
+                    table.update_cell(task_id, self._state, render.state("failed"))
             status.update(f"failed: {exc}")
-            log.write(f"failed: {exc}")
+            _write(log, Text(f"failed: {exc}", style=render.BAD))
             return
         finally:
             timer.stop()
@@ -270,9 +391,8 @@ class SwarmPane(Vertical):
 
         for result in outcome.results:
             verdict = outcome.verdicts.get(result.task.id)
-            mark = "PASS" if verdict is not None and verdict.passed else "FAIL"
-            self._rows[result.task.id] = (result.task.state, mark, result.task.prompt)
-        self._refresh()
+            table.update_cell(result.task.id, self._verdict,
+                              render.mark(verdict is not None and verdict.passed))
         answered = sum(1 for result in outcome.results if result.task.state == "answered")
         status.update(f"{answered}/{len(outcome.results)} answered")
 
@@ -286,15 +406,18 @@ class IstariApp(App[None]):
         Binding("ctrl+r", "run_swarm", "Run swarm"),
     ]
     CSS = """
-    #agent-status, #swarm-status { height: auto; padding: 0 1; color: $text-muted; }
-    #agent-live { height: 1; padding: 0 1; color: $text-muted; }
-    #swarm-live { height: auto; max-height: 5; padding: 0 1; color: $text-muted; }
-    #agent-log, #swarm-log { height: 1fr; border: round $panel; }
-    #agent-answer { height: auto; max-height: 10; padding: 0 1; }
+    #agent-status, #swarm-status { height: 1; padding: 0 1; color: $text-muted; }
+    #agent-live, #swarm-live { padding: 0 1; color: $text-muted; text-wrap: nowrap;
+                              text-overflow: ellipsis; }
+    #agent-live { height: 1; }
+    #swarm-live { height: auto; max-height: 6; }
+    #agent-log, #swarm-log { height: 1fr; border: round $panel; padding: 0 1; overflow-x: hidden;
+                             overflow-y: auto; scrollbar-gutter: stable; }
+    #agent-answer { height: auto; max-height: 50%; border: round $panel; padding: 0 1; }
     #agent-input { dock: bottom; }
     #swarm-tasks { height: 6; border: round $panel; }
     #swarm-run { width: auto; }
-    #swarm-table { height: 9; }
+    #swarm-table { height: auto; max-height: 9; }
     """
 
     def __init__(self, opener: HarnessOpener, **kwargs: object) -> None:

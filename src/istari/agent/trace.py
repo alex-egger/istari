@@ -8,6 +8,10 @@ either.
 
 StreamPrinter is the other half: what a model call looks like while it is
 happening rather than after it has finished.
+
+result_outcome is made here too, and stored on the step: a screen has room for
+one line about a tool result, and the line is only right when it is made from
+the whole payload rather than from the 500 characters a step keeps.
 """
 
 from __future__ import annotations
