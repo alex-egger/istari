@@ -216,7 +216,7 @@ async def test_a_cancelled_run_is_closed_without_awaiting(tmp_path: Path) -> Non
 # ---------- redaction ----------
 
 
-async def test_a_secret_the_agent_read_is_withheld_from_the_trajectory(tmp_path: Path) -> None:
+async def test_a_secret_the_agent_asks_for_is_refused_and_still_recorded(tmp_path: Path) -> None:
     model = ScriptedChatModel(script=[
         AIMessage(content="", tool_calls=[tool_call("read_file", {"path": ".env"}, "c1")]),
         AIMessage(content="", tool_calls=[artifact_call(_artifact(".env"))]),
@@ -226,19 +226,19 @@ async def test_a_secret_the_agent_read_is_withheld_from_the_trajectory(tmp_path:
     run = await run_agent(model, "what is the key?", _repo(tmp_path), max_steps=4,
                           trajectory=writer)
 
-    assert run.stopped == "answered", "the model may still read the file; only the record is withheld"
+    assert run.stopped == "answered", "a refusal is a result; the run goes on"
     assert SECRET not in writer.path.read_text(encoding="utf-8")
     entries = read_trajectory(writer.path)
     read = next(m for m in _messages(entries) if m.role == "tool" and m.name == "read_file")
     payload = json.loads(read.content)
-    assert payload["path"] == ".env", "the path is the evidence; only the content is withheld"
-    assert payload["content"].startswith("[redacted: ")
-    assert "secrets file" in payload["content"]
-    assert read.redacted == [".env"]
+    assert payload["ok"] is False
+    assert "refusing to read '.env'" in payload["error"] and "secrets file" in payload["error"]
+    assert payload["withheld"] == ".env"
+    assert read.redacted == [".env"], "the attempt is named, though nothing was read"
     end = entries[-1]
     assert isinstance(end, RunEnd)
     assert end.touched_secrets == [".env"], (
-        "a run that touched secrets can be recognised and kept out of a training set")
+        "a run that went after secrets can be recognised and kept out of a training set")
 
 
 @pytest.mark.parametrize(("path", "secret"), [
@@ -278,6 +278,16 @@ def test_content_written_into_a_secrets_file_is_withheld() -> None:
     assert withheld == [".env.toml"]
     assert redact_tool_args({"path": "notes.md", "content": "hello"}) == (
         {"path": "notes.md", "content": "hello"}, [])
+
+
+def test_a_refusal_names_the_path_it_kept_from_the_run() -> None:
+    payload = {"ok": False, "error": "refusing to read '.env': it is a secrets file",
+               "withheld": ".env"}
+
+    scrubbed, withheld = redact_tool_result(payload)
+
+    assert withheld == [".env"]
+    assert scrubbed == payload, "a refusal carries no content, so there is nothing to replace"
 
 
 def test_a_read_of_an_ordinary_file_is_left_alone() -> None:

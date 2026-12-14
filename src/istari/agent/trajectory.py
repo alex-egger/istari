@@ -11,16 +11,17 @@ charter and the tool schemas that produced it.
 Three properties are deliberate. It is append-only and fsynced per entry, like
 the swarm journal, so a run that dies still leaves the steps before it died. It
 is additive, so a front end that never asks for one writes exactly the bytes it
-wrote before. And it redacts: the tools may read a dotenv or a key file, and a
-file that keeps untruncated results must not become the place those values are
-archived. Redaction is recorded rather than silent - an entry says which paths
-were withheld, and the end of the run lists them - so a run that touched
-secrets can be recognised and kept out of a training set.
+wrote before. And it redacts: the repo tools refuse a secrets file before they
+open it, and what they cannot refuse - content a call writes into one, a result
+from a tool that is not a repo read - is withheld here. Withholding is recorded
+rather than silent - an entry says which paths were kept from it, a refusal
+included, and the end of the run lists them - so a run that went after secrets
+can be recognised and kept out of a training set.
 
-What redaction cannot see is worth saying plainly: a value the model copies out
-of a redacted file into its own summary, or writes into a file that is not
-secret by name, is still in the trajectory. The rule is about where content
-came from, not about what it looks like.
+What redaction cannot see is worth saying plainly: a secret that lives in a file
+whose name does not say so, or that the model copies into its own summary, is
+still in the trajectory. The rule is about where content came from, not about
+what it looks like.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ import os
 import time
 import uuid
 from collections.abc import Sequence
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Annotated, Any, Final, Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -40,18 +41,18 @@ from langchain_core.messages import BaseMessage
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+# Re-exported under their own names: the rule moved to istari.secrets so the
+# tools can use it, and the names this module has always had still resolve here.
+from istari.secrets import SAFE_DOTENV_SUFFIXES as SAFE_DOTENV_SUFFIXES
+from istari.secrets import SECRET_NAMES as SECRET_NAMES
+from istari.secrets import SECRET_SUFFIXES as SECRET_SUFFIXES
+from istari.secrets import is_secret_path as is_secret_path
 from istari.tokens import DEFAULT_MAX_TOKENS
 
 from .schema import StopReason
 from .validate import Verdict
 
 SCHEMA_VERSION: Final[int] = 1
-
-SECRET_NAMES: Final[frozenset[str]] = frozenset({
-    ".env", ".envrc", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
-})
-SECRET_SUFFIXES: Final[tuple[str, ...]] = (".pem", ".key", ".p12", ".pfx")
-SAFE_DOTENV_SUFFIXES: Final[tuple[str, ...]] = (".example", ".sample", ".template", ".dist")
 
 _ROLES: Final[dict[str, str]] = {
     "human": "user", "ai": "assistant", "tool": "tool", "system": "system",
@@ -120,7 +121,8 @@ class Message(BaseModel):
     meta: dict[str, Any] = Field(default_factory=dict,
                                  description="Token usage and the scalar response metadata.")
     redacted: list[str] = Field(default_factory=list,
-                                description="Paths whose content was withheld from this entry.")
+                                description="Paths this entry was not allowed to carry the "
+                                            "content of, by redaction or by a tool's refusal.")
     at: float
 
 
@@ -134,7 +136,8 @@ class RunEnd(BaseModel):
     error: str | None = None
     artifact: dict[str, Any] | None = None
     touched_secrets: list[str] = Field(default_factory=list,
-                                       description="Every path this run had content withheld from.")
+                                       description="Every path this run was refused or had "
+                                                   "content withheld from.")
     at: float
 
 
@@ -153,20 +156,6 @@ type TrajectoryEntry = Annotated[RunStart | Message | RunEnd | VerdictEntry,
                                  Field(discriminator="kind")]
 
 _ENTRY_ADAPTER: Final[TypeAdapter[TrajectoryEntry]] = TypeAdapter(TrajectoryEntry)
-
-
-def is_secret_path(path: str | Path) -> bool:
-    """Whether a path names a file whose contents must not be archived.
-
-    A name rule, not a content rule: it is cheap, it is explainable, and it
-    gives the same answer for the same path on every run. The dotenv rule
-    exempts templates - .env.example is meant to be read - and catches the
-    variants that are not: .env.toml, .env.local, .env.production.
-    """
-    name = PurePosixPath(str(path).replace("\\", "/")).name.lower()
-    if name in SECRET_NAMES or name.endswith(SECRET_SUFFIXES):
-        return True
-    return name.startswith(".env.") and not name.endswith(SAFE_DOTENV_SUFFIXES)
 
 
 def redact_url(url: str | None) -> str | None:
@@ -232,11 +221,16 @@ def _json_object(text: str) -> dict[str, Any] | None:
 def redact_tool_result(payload: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """A tool's JSON payload with everything that came from a secrets file withheld.
 
-    Two shapes matter. A read result names one path and carries its content; a
+    Three shapes matter. A read result names one path and carries its content; a
     search result carries a list of matches, each with its own path, and a
-    match inside a secrets file is that file's content by another route.
+    match inside a secrets file is that file's content by another route; and a
+    refusal names the path the tool would not open, which is not content but is
+    the evidence that this run went after it.
     """
     withheld: set[str] = set()
+    refused = payload.get("withheld")
+    if isinstance(refused, str) and refused:
+        withheld.add(refused)
     path = payload.get("path")
     if isinstance(path, str) and is_secret_path(path):
         for key, value in payload.items():

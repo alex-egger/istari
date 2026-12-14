@@ -336,7 +336,7 @@ async def test_the_fallback_answers_a_tool_call_the_run_never_ran() -> None:
 # ---------- what the journal withholds ----------
 
 
-async def test_a_secrets_file_is_withheld_from_the_journal(tmp_path: Path) -> None:
+async def test_a_secrets_file_is_refused_before_it_is_read(tmp_path: Path) -> None:
     (tmp_path / ".env").write_text("OPENAI_API_KEY=sk-must-not-be-shown\n", encoding="utf-8")
     model = ScriptedChatModel(script=[
         AIMessage(content="", tool_calls=[_read(".env", "c1")]),
@@ -347,7 +347,11 @@ async def test_a_secrets_file_is_withheld_from_the_journal(tmp_path: Path) -> No
 
     reads = [step for step in run.steps
              if isinstance(step, ToolResultStep) and step.name == "read_file"]
-    assert reads[0].redacted == [".env"]
+    assert "refusing to read" in reads[0].content and "secrets file" in reads[0].content
+    assert reads[0].paths == [], "a file the run never opened is not evidence"
+    assert reads[0].redacted == [".env"], "the attempt is named, so the run can be recognised"
+    shown = "\n".join(str(message.content) for call in model.calls for message in call)
+    assert "sk-must-not-be-shown" not in shown, "the value never reached the model"
     assert "sk-must-not-be-shown" not in run.model_dump_json(), \
         "the record a front end prints and keeps must not carry the secret either"
 

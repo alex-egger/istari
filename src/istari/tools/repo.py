@@ -29,12 +29,15 @@ import asyncio
 import codecs
 import os
 import re
+import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Annotated, Final, Literal
 
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, ConfigDict, Field
 
+from istari.secrets import is_secret_path
 from istari.tokens import CHARS_PER_TOKEN
 
 SKIP_DIRS: Final[frozenset[str]] = frozenset(
@@ -49,6 +52,17 @@ DEFAULT_READ_BYTES: Final[int] = 2_000
 MAX_MATCH_TEXT: Final[int] = 160
 MIN_LIST_ENTRIES: Final[int] = 10
 MIN_SEARCH_MATCHES: Final[int] = 5
+MAX_SEARCH_FILE_BYTES: Final[int] = 1_000_000
+"""A file larger than this is not searched.
+
+A search reads whole files, and the pattern is the model's: a regular expression
+over a multi-megabyte file is not a search, it is a way to spend a slot waiting.
+"""
+SEARCH_DEADLINE_S: Final[float] = 20.0
+"""How long one search may walk the tree before it stops and says so."""
+SEARCH_WAIT_S: Final[float] = SEARCH_DEADLINE_S * 2
+"""The backstop around the walk: the walk stops itself, this bounds the one
+regular expression that does not."""
 
 RESULT_SHARE: Final[float] = 1 / 6
 """The share of a slot one tool result may take.
@@ -76,6 +90,9 @@ class ToolFailure(BaseModel):
 
     ok: Literal[False] = False
     error: str
+    withheld: str | None = Field(
+        default=None,
+        description="The repo-relative path this refusal kept from the run, when it refused one.")
 
 
 class DirEntry(BaseModel):
@@ -140,6 +157,9 @@ class SearchResult(BaseModel):
     pattern: str
     matches: list[SearchMatch]
     truncated: bool = Field(description="True when a further match was found and left out.")
+    stopped_early: bool = Field(
+        default=False,
+        description="True when the search hit its time budget before it finished.")
 
 
 def resolve_in_root(root: Path, raw: str) -> Path:
@@ -152,6 +172,31 @@ def resolve_in_root(root: Path, raw: str) -> Path:
     return candidate
 
 
+def withheld_reason(relative: Path, deny: frozenset[str] = frozenset()) -> str | None:
+    """Why a repo-relative path is kept from a run, or None when it is not.
+
+    Three rules, one place. A directory the repository does not treat as source
+    (.git, weights, a virtualenv) is not something an agent reads; a file whose
+    name says it holds credentials is not something an agent is shown, because a
+    value that reached the model's context has left the machine and cannot be
+    withheld afterwards; and a caller may withhold a path of its own - an
+    evaluation withholds the answer key it is measuring against.
+
+    The path is the resolved one, so a symlink named notes.md that points at
+    .env.toml is judged as what it is.
+    """
+    for part in relative.parts:
+        if part in SKIP_DIRS:
+            return f"{part!r} is not part of the repository"
+    posix = relative.as_posix()
+    if is_secret_path(posix):
+        return "it is a secrets file"
+    for prefix in deny:
+        if posix == prefix or posix.startswith(f"{prefix}/"):
+            return f"{prefix!r} is withheld from this run"
+    return None
+
+
 def dump_payload(payload: BaseModel) -> str:
     """Every tool returns JSON text: a string is what every provider accepts.
 
@@ -162,8 +207,8 @@ def dump_payload(payload: BaseModel) -> str:
     return payload.model_dump_json()
 
 
-def fail_payload(message: str) -> str:
-    return dump_payload(ToolFailure(error=message))
+def fail_payload(message: str, *, withheld: str | None = None) -> str:
+    return dump_payload(ToolFailure(error=message, withheld=withheld))
 
 
 def _entries(target: Path, limit: int) -> tuple[list[DirEntry], int]:
@@ -239,12 +284,23 @@ def _candidates(base: Path) -> list[Path]:
     return found
 
 
-def _search(base: Path, root: Path, compiled: re.Pattern[str],
-            limit: int) -> tuple[list[SearchMatch], bool]:
+def _search(base: Path, root: Path, compiled: re.Pattern[str], limit: int,
+            deny: frozenset[str] = frozenset()) -> tuple[list[SearchMatch], bool, bool]:
+    """Matches, whether more were left out, and whether the walk ran out of time.
+
+    Bounded on purpose. The pattern is the model's, the files are whatever the
+    repository holds, and a search that reads a 200 MB file line by line - or
+    backtracks catastrophically on one line - holds a slot for as long as it
+    likes. A file over the size cap is skipped, and the walk stops at its
+    deadline and says so rather than finishing late.
+    """
     candidates = _candidates(base)
     matches: list[SearchMatch] = []
     seen: set[Path] = set()
+    deadline = time.monotonic() + SEARCH_DEADLINE_S
     for candidate in candidates:
+        if time.monotonic() > deadline:
+            return matches, True, True
         try:
             # Resolved per file, not per directory: a whole-repository search
             # walks into a symlink that points outside the root unless every
@@ -258,29 +314,39 @@ def _search(base: Path, root: Path, compiled: re.Pattern[str],
             continue
         seen.add(target)
         relative = target.relative_to(root)
-        if any(part in SKIP_DIRS for part in relative.parts):
+        if withheld_reason(relative, deny) is not None:
             continue
         try:
+            if target.stat().st_size > MAX_SEARCH_FILE_BYTES:
+                continue
             text = target.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
             continue
         for number, line in enumerate(text.splitlines(), start=1):
             if compiled.search(line):
                 if len(matches) >= limit:
-                    return matches, True
+                    return matches, True, False
                 matches.append(SearchMatch(path=relative.as_posix(), line=number,
                                            text=line.strip()[:MAX_MATCH_TEXT]))
-    return matches, False
+            if number % 512 == 0 and time.monotonic() > deadline:
+                return matches, True, True
+    return matches, False, False
 
 
-def repo_tools(root: Path, *, result_budget: int = MAX_READ_BYTES) -> list[BaseTool]:
+def repo_tools(root: Path, *, result_budget: int = MAX_READ_BYTES,
+                deny: Iterable[str] = ()) -> list[BaseTool]:
     """The tool set an agent gets for one repository root.
 
     result_budget is how many bytes one result may put into a slot; the harness
     passes what its slot allows, and the default is the largest a result may
     ever be, for a caller that has no slot to size against.
+
+    deny names repo-relative paths this run may not read at all, on top of the
+    ones every run is denied: an evaluation withholds the answer key it measures
+    against, because a key the agent can open is not a key.
     """
     root = Path(root).resolve()
+    withheld = frozenset(deny)
     read_default = min(DEFAULT_READ_BYTES, result_budget)
     list_limit = min(MAX_LIST_ENTRIES, max(MIN_LIST_ENTRIES, result_budget // ENTRY_CHARS))
     match_limit = min(MAX_SEARCH_MATCHES, max(MIN_SEARCH_MATCHES, result_budget // MATCH_CHARS))
@@ -293,6 +359,10 @@ def repo_tools(root: Path, *, result_budget: int = MAX_READ_BYTES) -> list[BaseT
         """List the entries of a directory inside the repository."""
         try:
             target = resolve_in_root(root, path)
+            relative = target.relative_to(root)
+            if (reason := withheld_reason(relative, withheld)) is not None:
+                return fail_payload(f"refusing to list {path!r}: {reason}",
+                                    withheld=relative.as_posix())
             if not target.is_dir():
                 return fail_payload(f"not a directory: {path!r}")
             entries, total = await asyncio.to_thread(_entries, target, list_limit)
@@ -312,9 +382,13 @@ def repo_tools(root: Path, *, result_budget: int = MAX_READ_BYTES) -> list[BaseT
         """Read part of a file inside the repository. When truncated is true, read again with offset=next_offset."""
         try:
             target = resolve_in_root(root, path)
+            relative_path = target.relative_to(root)
+            if (reason := withheld_reason(relative_path, withheld)) is not None:
+                return fail_payload(f"refusing to read {path!r}: {reason}",
+                                    withheld=relative_path.as_posix())
             if not target.is_file():
                 return fail_payload(f"not a file: {path!r}")
-            relative = target.relative_to(root).as_posix()
+            relative = relative_path.as_posix()
             limit = min(max_bytes, result_budget)
             seen = served.setdefault(relative, [])
             if (held := _covered(seen, offset, offset + limit)) is not None:
@@ -324,7 +398,9 @@ def repo_tools(root: Path, *, result_budget: int = MAX_READ_BYTES) -> list[BaseT
                          "read from next_offset for the rest of the file"))
             raw, start, next_offset, size = await asyncio.to_thread(_read, target, offset, limit)
             seen.append((start, next_offset, next_offset >= size))
-            return dump_payload(ReadFileResult(path=path, size_bytes=size,
+            # The path the repository knows the file by, not the one the model
+            # wrote: a result is evidence, and evidence names the real file.
+            return dump_payload(ReadFileResult(path=relative, size_bytes=size,
                                                truncated=next_offset < size,
                                                content=raw.decode("utf-8", "replace"),
                                                offset=start, next_offset=next_offset))
@@ -343,9 +419,19 @@ def repo_tools(root: Path, *, result_budget: int = MAX_READ_BYTES) -> list[BaseT
             return fail_payload(f"invalid regular expression: {exc}")
         try:
             base = resolve_in_root(root, path)
+            relative = base.relative_to(root)
+            if (reason := withheld_reason(relative, withheld)) is not None:
+                return fail_payload(f"refusing to search {path!r}: {reason}",
+                                    withheld=relative.as_posix())
         except ValueError as exc:
             return fail_payload(str(exc))
-        matches, truncated = await asyncio.to_thread(_search, base, root, compiled, match_limit)
-        return dump_payload(SearchResult(pattern=pattern, matches=matches, truncated=truncated))
+        try:
+            matches, truncated, stopped = await asyncio.wait_for(
+                asyncio.to_thread(_search, base, root, compiled, match_limit, withheld),
+                timeout=SEARCH_WAIT_S)
+        except TimeoutError:
+            return fail_payload("the search took too long; narrow the path or the pattern")
+        return dump_payload(SearchResult(pattern=pattern, matches=matches, truncated=truncated,
+                                          stopped_early=stopped))
 
     return [list_dir, read_file, search]

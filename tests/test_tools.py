@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
+import pytest
+
+from istari.tools import repo
 from istari.tools.repo import repo_tools, result_budget_bytes
 
 
-def _tools(root: Path, *, budget: int | None = None) -> dict:
-    tools = repo_tools(root) if budget is None else repo_tools(root, result_budget=budget)
+def _tools(root: Path, *, budget: int | None = None, deny: tuple[str, ...] = ()) -> dict:
+    tools = (repo_tools(root, deny=deny) if budget is None
+             else repo_tools(root, result_budget=budget, deny=deny))
     return {tool.name: tool for tool in tools}
 
 
@@ -186,3 +191,100 @@ async def test_search_reports_a_file_under_its_real_path_once(tmp_path: Path) ->
 
     assert [match["path"] for match in found["matches"]] == ["pkg/mod.py"], \
         "one file is one set of matches, however many names it has here"
+
+
+# ---------- what a run is never shown ----------
+
+
+async def test_a_secrets_file_is_refused_before_it_is_opened(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("KEY=sk-not-for-you\n", encoding="utf-8")
+    tools = _tools(tmp_path)
+
+    read = json.loads(await tools["read_file"].ainvoke({"path": ".env"}))
+
+    assert read["ok"] is False and "secrets file" in read["error"]
+    assert read["withheld"] == ".env", "the refusal names what it kept from the run"
+    assert "sk-not-for-you" not in json.dumps(read)
+
+
+async def test_a_symlink_to_a_secrets_file_is_judged_as_what_it_is(tmp_path: Path) -> None:
+    (tmp_path / ".env.toml").write_text("KEY=sk-not-for-you\n", encoding="utf-8")
+    (tmp_path / "notes.md").symlink_to(tmp_path / ".env.toml")
+
+    read = json.loads(await _tools(tmp_path)["read_file"].ainvoke({"path": "notes.md"}))
+
+    assert read["ok"] is False and "secrets file" in read["error"]
+    assert read["withheld"] == ".env.toml", "the path is the one the repository knows"
+
+
+async def test_a_caller_can_withhold_a_path_of_its_own(tmp_path: Path) -> None:
+    (tmp_path / "eval").mkdir()
+    (tmp_path / "eval" / "answers.json").write_text('{"q1": "42"}', encoding="utf-8")
+    (tmp_path / "notes.md").write_text("42\n", encoding="utf-8")
+    tools = _tools(tmp_path, deny=("eval",))
+
+    for name, args in (("read_file", {"path": "eval/answers.json"}),
+                       ("list_dir", {"path": "eval"}),
+                       ("search", {"pattern": "42", "path": "eval"})):
+        out = json.loads(await tools[name].ainvoke(args))
+        assert out["ok"] is False and "withheld from this run" in out["error"]
+
+    found = json.loads(await tools["search"].ainvoke({"pattern": "42"}))
+    assert [match["path"] for match in found["matches"]] == ["notes.md"], \
+        "a withheld path is not searched either"
+    assert json.loads(await tools["read_file"].ainvoke({"path": "notes.md"}))["ok"] is True
+
+
+async def test_search_does_not_report_what_is_inside_a_secrets_file(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("TOKEN=abc123\n", encoding="utf-8")
+    (tmp_path / "keep.py").write_text("TOKEN = 1\n", encoding="utf-8")
+
+    found = json.loads(await _tools(tmp_path)["search"].ainvoke({"pattern": "TOKEN"}))
+
+    assert [match["path"] for match in found["matches"]] == ["keep.py"]
+
+
+async def test_a_read_names_the_file_the_repository_knows(tmp_path: Path) -> None:
+    (tmp_path / "real.md").write_text("hello\n", encoding="utf-8")
+    (tmp_path / "alias.md").symlink_to(tmp_path / "real.md")
+
+    out = json.loads(await _tools(tmp_path)["read_file"].ainvoke({"path": "./alias.md"}))
+
+    assert out["path"] == "real.md", "a result is evidence, and evidence names the real file"
+
+
+# ---------- a search is bounded: it reads files, and the pattern is the model's ----------
+
+
+async def test_search_skips_a_file_too_large_to_be_a_search(tmp_path: Path) -> None:
+    (tmp_path / "huge.py").write_text("VALUE\n" * 200_000, encoding="utf-8")
+    (tmp_path / "keep.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    found = json.loads(await _tools(tmp_path)["search"].ainvoke({"pattern": "VALUE"}))
+
+    assert [match["path"] for match in found["matches"]] == ["keep.py"]
+    assert found["stopped_early"] is False
+
+
+async def test_a_search_that_runs_out_of_time_says_so(tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "keep.py").write_text("VALUE = 1\n", encoding="utf-8")
+    # A deadline already past: the walk stops before it opens its first file.
+    monkeypatch.setattr(repo, "SEARCH_DEADLINE_S", -1.0)
+
+    found = json.loads(await _tools(tmp_path)["search"].ainvoke({"pattern": "VALUE"}))
+
+    assert found["stopped_early"] is True and found["truncated"] is True
+    assert found["matches"] == []
+
+
+async def test_a_walk_that_will_not_stop_is_cut_off(tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deadline cannot interrupt one regular expression; the wait around it can."""
+    (tmp_path / "keep.py").write_text("VALUE = 1\n", encoding="utf-8")
+    monkeypatch.setattr(repo, "SEARCH_WAIT_S", 0.05)
+    monkeypatch.setattr(repo, "_search", lambda *args: time.sleep(0.5))
+
+    out = json.loads(await _tools(tmp_path)["search"].ainvoke({"pattern": "VALUE"}))
+
+    assert out["ok"] is False and "took too long" in out["error"]
