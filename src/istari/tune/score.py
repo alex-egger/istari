@@ -16,17 +16,18 @@ the summary is what a set of records adds up to.
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from istari.agent.schema import Artifact, StopReason
 from istari.agent.trajectory import RunEnd, TrajectoryEntry
 from istari.agent.validate import Finding, Verdict
-from istari.results import append_record, results_path
+from istari.results import append_record, read_records, results_path
 
 from .judge import RUBRIC_ITEMS, Judgement, RubricJudge
 from .tasks import Task, check_answer
@@ -56,11 +57,19 @@ class EvalRecord(BaseModel):
     provider: str
     model: str
     root: str
+    run_id: str = Field(
+        default="",
+        description="The trajectory's run id. Empty in a record written before runs "
+                    "were identified; such a record is never taken for a duplicate.")
     stopped: StopReason | None
     error: str | None
     artifact: Artifact | None
     validator: Verdict | None
     key: Verdict
+    key_sha256: str = Field(
+        default="",
+        description="Digest of the answer key this run was scored against, so a re-score "
+                    "after the keys changed is a different record, not a second copy.")
     trace: Verdict
     counts: TraceCounts
     judge: Judgement | None
@@ -88,6 +97,11 @@ class Summary:
     context_exhausted: int
     fallback_reports: int
     excluded: int
+
+
+def key_digest(task: Task) -> str:
+    """The digest of the key this task is scored with."""
+    return hashlib.sha256(task.key.model_dump_json().encode("utf-8")).hexdigest()
 
 
 def by_question(tasks: Sequence[Task]) -> dict[str, Task]:
@@ -129,9 +143,10 @@ async def score_run(task: Task, entries: Sequence[TrajectoryEntry], *, trajector
     judgement = await judge.judge(task.question, entries) if judge is not None else None
     return EvalRecord(
         task_id=task.id, question=task.question, provider=start.provider, model=start.model,
-        root=start.root, stopped=end.stopped if end is not None else None,
+        root=start.root, run_id=start.id, stopped=end.stopped if end is not None else None,
         error=end.error if end is not None else None, artifact=artifact,
         validator=_validator(entries), key=check_answer(task, artifact),
+        key_sha256=key_digest(task),
         trace=check_trace(entries), counts=trace_counts(entries), judge=judgement,
         trajectory=str(trajectory), at=time.time())
 
@@ -140,11 +155,14 @@ def eligible(record: EvalRecord) -> bool:
     """Whether a rejection sampler would keep this run on the evidence here.
 
     The deterministic verdicts only: a run a judge liked is still a run that
-    cited a file it never read. What rubric score a run needs is a later step's
-    decision, and is not made here.
+    cited a file it never read. Nor is a run whose answer came from the fallback
+    reporter the agent's answer: the reporter is a second model call over the
+    transcript, and keeping the run would train on that call instead. What
+    rubric score a run needs is a later step's decision, and is not made here.
     """
     return (record.validator is not None and record.validator.passed
-            and record.key.passed and record.trace.passed)
+            and record.key.passed and record.trace.passed
+            and not record.counts.fallback_report)
 
 
 def _passed(verdict: Verdict, name: str) -> bool:
@@ -191,8 +209,34 @@ def _summarise(provider: str, model: str, records: Sequence[EvalRecord]) -> Summ
     )
 
 
-def append_eval(record: EvalRecord) -> Path:
-    """Append one record to the file for the model that ran, and return the path."""
+def _judged_by(record: EvalRecord) -> tuple[str, str, str] | None:
+    judge = record.judge
+    return None if judge is None else (judge.provider, judge.model, judge.rubric_sha256)
+
+
+def already_recorded(record: EvalRecord, path: Path) -> bool:
+    """Whether this exact scoring is already in the file at path.
+
+    One run, one key, one judge is one measurement. Scoring the same
+    trajectories again and appending the result would count every run twice in
+    anything that reads the file, so the second copy is not written. A re-score
+    against a changed key, or by a different judge, is a different measurement
+    and is kept.
+    """
+    if not record.run_id:
+        return False
+    identity = (record.run_id, record.key_sha256, _judged_by(record))
+    return any((other.run_id, other.key_sha256, _judged_by(other)) == identity
+               for other in read_records(path, EvalRecord, label="eval record"))
+
+
+def append_eval(record: EvalRecord) -> Path | None:
+    """Append one record to the file for the model that ran, unless it is already there.
+
+    Returns the path, or None when the file already held this scoring.
+    """
     path = results_path(f"eval-{record.provider}-{record.model}.jsonl")
+    if already_recorded(record, path):
+        return None
     append_record(path, record)
     return path

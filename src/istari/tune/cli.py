@@ -91,6 +91,8 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
                    help="comma-separated question ids to run; default every question")
     p.add_argument("--limit", type=int, default=None,
                    help="run only the first N questions of the selection")
+    p.add_argument("--no-lint", action="store_true",
+                   help="run the questions even when a key does not hold for --root")
     add_model_args(p, steps_help="tool-call budget per question")
     add_serving_args(p,
                      slots_help="agents in flight at once; the server is started with the same count")
@@ -266,22 +268,25 @@ def _report(records: Sequence[EvalRecord]) -> None:
         print(f"    {'context exhausted':<28}{_rate(summary.context_exhausted, summary.runs)}")
         print(f"    {'fallback report':<28}{_rate(summary.fallback_reports, summary.runs)}")
         print(f"    {'excluded from training':<28}{_rate(summary.excluded, summary.runs)}"
-              "  (validator, key or trajectory check failed)")
+              "  (validator, key or trajectory check failed, or the answer came "
+              "from the fallback reporter)")
 
 
 async def _score_jobs(jobs: Sequence[tuple[Task, Path]], args: argparse.Namespace,
                       opener: Opener, *, judging: bool = True, record: bool = True,
-                      ) -> tuple[list[EvalRecord], int, list[Path]]:
+                      ) -> tuple[list[EvalRecord], int, list[Path], int]:
     """Score every trajectory, printing each row as it lands.
 
-    Returns the records, the number of trajectories that could not be read, and
-    the record files that were written.
+    Returns the records, the number of trajectories that could not be read, the
+    record files that were written, and the number of scorings that were already
+    in those files and so were not written again.
     """
     from istari.agent.trajectory import read_trajectory
 
     records: list[EvalRecord] = []
     paths: dict[Path, int] = {}
     unreadable = 0
+    repeated = 0
     async with (_judge_for(args, opener) if judging else nullcontext(None)) as judge:
         if judge is not None:
             print(f"\njudge: {judge.provider}/{judge.model_name}, rubric {rubric_digest()[:12]}",
@@ -298,9 +303,48 @@ async def _score_jobs(jobs: Sequence[tuple[Task, Path]], args: argparse.Namespac
             records.append(scored)
             if record:
                 path = append_eval(scored)
-                paths[path] = paths.get(path, 0) + 1
+                if path is None:
+                    repeated += 1
+                else:
+                    paths[path] = paths.get(path, 0) + 1
             print(_table_row(scored), flush=True)
-    return records, unreadable, list(paths)
+    if repeated:
+        print(f"{repeated} scoring(s) were already in the record file; not written again",
+              flush=True)
+    return records, unreadable, list(paths), repeated
+
+
+def _keys_hold(tasks: Sequence[Task], root: Path) -> bool:
+    """Whether every key holds for the repository the agent is about to read.
+
+    A key that names a file this root does not have, or a string no cited file
+    contains, is a question nobody can answer from here: the run would pay for
+    the agent and score an answer that was never possible. Finding that out
+    costs a second, and is done before the first question runs.
+    """
+    verdict = lint_tasks(tasks, root)
+    if verdict.passed:
+        return True
+    print(f"the answer keys do not hold for {root}:", file=sys.stderr)
+    for finding in verdict.findings:
+        if not finding.passed:
+            print(f"  FAIL  {finding.name}: {finding.detail}", file=sys.stderr)
+    print("fix the keys, or pass --no-lint to measure with them as they are",
+          file=sys.stderr)
+    return False
+
+
+def _withheld_key(path: Path, root: Path) -> str | None:
+    """The question set as the agent's tools know it, when the root holds it.
+
+    The key is the ground truth of the run, and a model that can open the file
+    it is measured against has not been measured. A set that lives outside the
+    root needs nothing withheld: the tools refuse a path outside it anyway.
+    """
+    try:
+        return path.resolve().relative_to(root).as_posix()
+    except ValueError:
+        return None
 
 
 async def cmd_eval(args: argparse.Namespace, *, opener: Opener | None = None) -> int:
@@ -325,14 +369,20 @@ async def cmd_eval(args: argparse.Namespace, *, opener: Opener | None = None) ->
         print("no questions selected", file=sys.stderr)
         return 2
 
+    root = Path(args.root).resolve()
+    if not args.no_lint and not _keys_hold(tasks, root):
+        return 2
+
     config = model_config(args)
     if config is None:
         return 2
 
-    root = Path(args.root).resolve()
     directory = trajectories_dir(True)
     opener = opener or open_harness
+    withheld = _withheld_key(path, root)
     print(f"eval: {config.provider}/{config.model}  {len(tasks)} question(s)  root={root}")
+    if withheld is not None:
+        print(f"answer key withheld from the agent: {withheld}")
     print(f"trajectories: {directory}", flush=True)
 
     def on_start(task: SwarmTask) -> None:
@@ -345,7 +395,8 @@ async def cmd_eval(args: argparse.Namespace, *, opener: Opener | None = None) ->
                       slots=args.slots, threads=args.threads, ctx_per_slot=args.ctx_per_slot,
                       timeout_s=args.timeout, max_retries=args.retries,
                       max_tokens=args.max_tokens, temperature=args.temperature,
-                      trajectories=directory) as harness:
+                      trajectories=directory,
+                      deny=[withheld] if withheld is not None else []) as harness:
         try:
             outcome = await harness.swarm([task.question for task in tasks],
                                           ids=[task.id for task in tasks],
@@ -364,8 +415,8 @@ async def cmd_eval(args: argparse.Namespace, *, opener: Opener | None = None) ->
         else:
             jobs.append((task, trajectory))
 
-    records, unreadable, paths = await _score_jobs(jobs, args, opener,
-                                                   judging=not args.no_judge)
+    records, unreadable, paths, _ = await _score_jobs(jobs, args, opener,
+                                                      judging=not args.no_judge)
     _report(records)
     for record_path in paths:
         print(f"records: {record_path}")
@@ -424,8 +475,8 @@ async def cmd_score(args: argparse.Namespace, *, opener: Opener | None = None) -
         print(f"nothing was scored: no trajectory in {directory} is a run of this question set",
               file=sys.stderr)
         return 2
-    records, unscorable, paths = await _score_jobs(jobs, args, opener or open_harness,
-                                                   judging=args.judge, record=args.record)
+    records, unscorable, paths, _ = await _score_jobs(jobs, args, opener or open_harness,
+                                                      judging=args.judge, record=args.record)
     _report(records)
     for record_path in paths:
         print(f"records: {record_path}")

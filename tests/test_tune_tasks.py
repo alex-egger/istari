@@ -163,15 +163,27 @@ def test_an_abstention_has_to_be_said_out_loud() -> None:
     task = _task(AnswerKey(abstain=True, forbid=["sqlite"]))
 
     assert check_answer(task, _artifact(
-        "There is no database: records are JSONL files.")).passed
+        "There is no database: records are JSONL files.",
+        ["src/istari/results.py"])).passed
     assert check_answer(task, _artifact(
-        "SQLite stores the run records.")).failed_names == ("forbid", "abstains")
+        "SQLite stores the run records.",
+        ["src/istari/results.py"])).failed_names == ("forbid", "abstains")
+
+
+def test_an_abstention_has_to_say_where_it_looked() -> None:
+    task = _task(AnswerKey(abstain=True))
+
+    assert check_answer(task, _artifact("There is no database.")).failed_names == ("evidence",), (
+        "there is none, with nothing cited, is a guess")
+    assert check_answer(task, _artifact(
+        "There is no database.", ["src/istari/results.py"])).passed
 
 
 def test_reporting_a_failed_search_is_not_an_abstention() -> None:
     task = _task(AnswerKey(abstain=True))
 
-    verdict = check_answer(task, _artifact("I could not find any database in the files I read."))
+    verdict = check_answer(task, _artifact("I could not find any database in the files I read.",
+                                           ["src/istari/results.py"]))
 
     assert verdict.failed_names == ("abstains",), (
         "a thing that is not there and a thing that was not found are different findings")

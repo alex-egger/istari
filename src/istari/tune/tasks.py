@@ -52,7 +52,10 @@ An abstention is only worth anything when it claims non-existence, so the key
 requires one of these rather than the absence of a claim. "I could not find the
 constant" is deliberately not one of them: a failed search is not the same
 finding as a thing that is not there, and a key that accepted the first would
-reward a model for not having looked hard enough.
+reward a model for not having looked hard enough. An abstention also has to
+cite at least one path - where it looked - which is checked in check_answer
+rather than in the key, because a key names files that hold the answer and
+there is no such file for a thing that is not there.
 """
 
 _SEPARATORS: Final[re.Pattern[str]] = re.compile(r"[\s_]+")
@@ -78,7 +81,8 @@ class AnswerKey(BaseModel):
         description="Strings the summary must not contain.")
     abstain: bool = Field(
         default=False,
-        description="The repository has no such thing; the summary must say so.")
+        description="The repository has no such thing; the summary must say so, and cite "
+                    "at least one path as where it looked.")
     notes: str = Field(default="", description="Why this is the key, for a human reader.")
 
 
@@ -216,6 +220,14 @@ def check_answer(task: Task, artifact: Artifact | Mapping[str, Any] | None) -> V
             name="abstains", passed=said,
             detail="says there is none" if said
             else "no explicit negation: the answer does not say there is none"))
+        # A key can name the files a positive answer has to cite, and an
+        # abstention has no such file to name. So the evidence is required here:
+        # "there is none" with nothing cited is a guess, and the trajectory
+        # check then decides whether the path it cited was one it read.
+        findings.append(Finding(
+            name="evidence", passed=bool(paths),
+            detail=f"{len(paths)} path(s) cited as where it looked" if paths
+            else "cites nothing: an abstention has to say where it looked"))
 
     return Verdict.of(findings)
 

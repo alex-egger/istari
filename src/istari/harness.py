@@ -114,10 +114,12 @@ class Harness:
     """A reachable model, a root to read, and the two things a front end asks of it."""
 
     def __init__(self, config: ProviderConfig, model: BaseChatModel, root: Path, *,
-                 steps: int = DEFAULT_MAX_STEPS, slots: int = 4, threads: int = 12,
+                 steps: int = DEFAULT_MAX_STEPS, slots: int = 4,
+                 threads: int = 12,
                  ctx_per_slot: int = 8192, max_tokens: int = DEFAULT_MAX_TOKENS,
                  journal: Journal | None = None,
-                 trajectories: Path | None = None) -> None:
+                 trajectories: Path | None = None,
+                 deny: Sequence[str] = ()) -> None:
         self.config = config
         self.model = model
         self.root = Path(root).resolve()
@@ -128,6 +130,7 @@ class Harness:
         self.max_tokens = max_tokens
         self.journal = journal
         self.trajectories = trajectories
+        self.deny = tuple(deny)
 
     def _writer(self, name: str, task: str, root: Path) -> TrajectoryWriter | None:
         """A trajectory for one run, or None when capture is off."""
@@ -149,7 +152,8 @@ class Harness:
         writer = self._writer("agent", task, self.root)
         run = await run_agent(self.model, task, self.root, max_steps=self.steps,
                               on_step=on_step, on_token=on_token, trajectory=writer,
-                              ctx_per_slot=self.ctx_per_slot, max_tokens=self.max_tokens)
+                              ctx_per_slot=self.ctx_per_slot, max_tokens=self.max_tokens,
+                              deny=self.deny)
         verdict = validate_artifact(run.artifact, self.root, steps=run.steps)
         if writer is not None:
             # The verdict is the harness's rather than the loop's, so it is
@@ -199,7 +203,7 @@ class Harness:
                                   on_step=_tagged(on_step, task.id),
                                   on_token=_tagged(on_token, task.id),
                                   trajectory=writer, ctx_per_slot=self.ctx_per_slot,
-                                  max_tokens=self.max_tokens)
+                                  max_tokens=self.max_tokens, deny=self.deny)
             verdict = validate_artifact(run.artifact, Path(task.root), steps=run.steps)
             if writer is not None:
                 await writer.verdict(verdict)
@@ -227,6 +231,7 @@ async def open_harness(config: ProviderConfig, *, base_url: str | None = None,
                        max_tokens: int = DEFAULT_MAX_TOKENS, temperature: float = 0.0,
                        journal: Journal | None = None,
                        trajectories: Path | None = None,
+                       deny: Sequence[str] = (),
                        model_factory: Callable[[ProviderConfig], BaseChatModel] | None = None,
                        ) -> AsyncGenerator[Harness]:
     """A harness for the length of the block; any server it starts stops on the way out.
@@ -240,6 +245,9 @@ async def open_harness(config: ProviderConfig, *, base_url: str | None = None,
     is also what the context budget holds back for a run's report: a caller
     that raises it gets a run whose reads stop earlier, not one that overflows
     its slot on the way to the answer.
+
+    deny names repo-relative paths no run in this harness may read: an
+    evaluation passes the answer key it is measuring against.
     """
     build = model_factory or (lambda cfg: build_model(cfg, timeout_s=timeout_s,
                                                       max_retries=max_retries,
@@ -253,8 +261,8 @@ async def open_harness(config: ProviderConfig, *, base_url: str | None = None,
             local = resolve_config("local", config.model, url)
             yield Harness(local, build(local), resolved, steps=steps, slots=slots,
                           threads=threads, ctx_per_slot=ctx_per_slot, max_tokens=max_tokens,
-                          journal=journal, trajectories=trajectories)
+                          journal=journal, trajectories=trajectories, deny=deny)
     else:
         yield Harness(config, build(config), resolved, steps=steps, slots=slots,
                       threads=threads, ctx_per_slot=ctx_per_slot, max_tokens=max_tokens,
-                      journal=journal, trajectories=trajectories)
+                      journal=journal, trajectories=trajectories, deny=deny)

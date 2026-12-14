@@ -460,7 +460,8 @@ async def run_agent(model: BaseChatModel, task: str, root: Path, *,
                     on_token: TokenSink | None = None,
                     trajectory: TrajectoryWriter | None = None,
                     ctx_per_slot: int | None = None,
-                    max_tokens: int = DEFAULT_MAX_TOKENS) -> AgentRun:
+                    max_tokens: int = DEFAULT_MAX_TOKENS,
+                    deny: Sequence[str] = ()) -> AgentRun:
     """Investigate, then report. The report is structured; the investigation is not.
 
     ctx_per_slot sizes the run to its slot: it caps what one tool result may
@@ -469,9 +470,13 @@ async def run_agent(model: BaseChatModel, task: str, root: Path, *,
     max_tokens is what one call may produce, and so what the context budget
     holds back for the report. on_step and on_token are the two things a caller
     is shown: what the run did, and what the model is doing.
+
+    deny names repo-relative paths this run may not read at all, on top of the
+    ones every run is denied: an evaluation withholds the answer key it
+    measures against, because a key the agent can open is not a key.
     """
     budget = result_budget_bytes(ctx_per_slot) if ctx_per_slot is not None else MAX_READ_BYTES
-    result = await run_loop(model, task, tools=repo_tools(root, result_budget=budget),
+    result = await run_loop(model, task, tools=repo_tools(root, result_budget=budget, deny=deny),
                             charter=CHARTER, schema=Artifact, max_tool_calls=max_steps,
                             on_step=on_step, on_token=on_token, trajectory=trajectory,
                             ctx_per_slot=ctx_per_slot, max_tokens=max_tokens)

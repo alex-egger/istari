@@ -28,8 +28,16 @@ from istari.harness import Harness, open_harness
 from istari.results import read_records
 from istari.tune import cli as tune_cli
 from istari.tune.judge import RUBRIC_ITEMS, Judgement, Rubric, RubricJudge
-from istari.tune.score import EvalRecord, by_question, eligible, score_run, summarise
-from istari.tune.tasks import load_tasks
+from istari.tune.score import (
+    EvalRecord,
+    append_eval,
+    by_question,
+    eligible,
+    key_digest,
+    score_run,
+    summarise,
+)
+from istari.tune.tasks import AnswerKey, Task, load_tasks
 from istari.tune.trace import TRACE_CHECKS, TraceCounts
 
 AGENT = "agent-fake"
@@ -41,15 +49,15 @@ TASKS: list[dict[str, Any]] = [
      "key": {"files": ["notes.md"], "contains": ["42"]}},
     {"id": "none", "question": "Which database stores the records?",
      "key": {"abstain": True, "forbid": ["sqlite"]}},
-    {"id": "lines", "question": "How many lines does notes.md have?",
-     "key": {"files": ["notes.md"], "contains": ["2"]}},
+    {"id": "spare", "question": "What is the spare value in notes.md?",
+     "key": {"files": ["notes.md"], "contains": ["7"]}},
 ]
 
 
 def _repo(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
     root.mkdir(exist_ok=True)
-    (root / "notes.md").write_text("the answer is 42\n", encoding="utf-8")
+    (root / "notes.md").write_text("the answer is 42\nthe spare is 7\n", encoding="utf-8")
     return root
 
 
@@ -80,13 +88,12 @@ class Investigator(ScriptedChatModel):
             if "database" in question:
                 return AIMessage(content="", tool_calls=[artifact_call({
                     "summary": "There is no database: the records are JSONL files.",
-                    "files_touched": [], "risks": ["none"], "confidence": 0.8})])
+                    "files_touched": ["notes.md"], "risks": ["none"], "confidence": 0.8})])
             return AIMessage(content="", tool_calls=[artifact_call({
                 "summary": "notes.md says the answer is 42.", "files_touched": ["notes.md"],
                 "risks": ["none"], "confidence": 0.9})])
-        if "database" in question:
-            return AIMessage(content="", tool_calls=[tool_call(
-                "search", {"pattern": "sqlite"}, "s1")])
+        # The abstention reads the file that holds the records: an answer that
+        # says there is none has to cite where it looked.
         return AIMessage(content="", tool_calls=[tool_call(
             "read_file", {"path": "notes.md"}, "r1")])
 
@@ -179,7 +186,7 @@ async def test_one_run_is_scored_by_the_key_the_validator_and_the_trajectory(
 
 
 async def test_a_run_that_fails_the_key_still_has_its_other_verdicts(tmp_path: Path) -> None:
-    record = await _one_run(tmp_path, "How many lines does notes.md have?", Investigator())
+    record = await _one_run(tmp_path, "What is the spare value in notes.md?", Investigator())
 
     assert record.key.failed_names == ("contains",)
     assert record.validator is not None and record.validator.passed
@@ -286,10 +293,61 @@ def test_a_summary_is_kept_per_model() -> None:
     ({"trace": Verdict(passed=False)}, False),
     ({"validator": Verdict(passed=False)}, False),
     ({"validator": None}, False),
+    ({"counts": TraceCounts(fallback_report=True)}, False),
 ])
-def test_a_run_is_eligible_only_when_all_three_deterministic_verdicts_pass(
+def test_a_run_is_eligible_only_when_every_deterministic_check_passes(
         changes: dict[str, Any], kept: bool) -> None:
     assert eligible(_record(**changes)) is kept
+
+
+async def test_a_record_says_which_run_and_which_key_it_scored(tmp_path: Path) -> None:
+    record = await _one_run(tmp_path, "What does notes.md say?", Investigator())
+
+    assert record.run_id == Path(record.trajectory).stem
+    assert record.key_sha256 == key_digest(_task(tmp_path, "What does notes.md say?"))
+
+
+def test_a_key_digest_follows_the_key() -> None:
+    one = Task(id="a", question="q?", key=AnswerKey(contains=["42"]))
+    same = Task(id="a", question="q?", key=AnswerKey(contains=["42"]))
+    other = Task(id="a", question="q?", key=AnswerKey(contains=["7"]))
+
+    assert key_digest(one) == key_digest(same)
+    assert key_digest(one) != key_digest(other)
+
+
+def test_the_same_run_scored_the_same_way_is_not_recorded_twice(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path / "results"))
+    scored = _record(run_id="run-1", key_sha256="a" * 64)
+
+    assert append_eval(scored) is not None
+    assert append_eval(scored) is None, "one run, one key, one judge is one measurement"
+    assert append_eval(_record(run_id="run-1", key_sha256="b" * 64)) is not None
+    assert append_eval(_record(run_id="run-1", key_sha256="a" * 64,
+                               judge=_judgement())) is not None
+    assert append_eval(_record(run_id="run-2", key_sha256="a" * 64)) is not None
+    assert append_eval(_record(run_id="", key_sha256="a" * 64)) is not None
+    assert append_eval(_record(run_id="", key_sha256="a" * 64)) is not None
+
+    assert len(_records(tmp_path)) == 6, "a record with no run id is never a duplicate"
+
+
+async def test_a_run_answered_by_the_fallback_reporter_is_not_eligible(tmp_path: Path) -> None:
+    model = ScriptedChatModel(script=[
+        AIMessage(content="", tool_calls=[tool_call("read_file", {"path": "notes.md"}, "r1")]),
+        AIMessage(content="It says the answer is 42."),
+        AIMessage(content="", tool_calls=[artifact_call({
+            "summary": "notes.md says the answer is 42.", "files_touched": ["notes.md"],
+            "risks": ["none"], "confidence": 0.9})]),
+    ])
+
+    record = await _one_run(tmp_path, "What does notes.md say?", model)
+
+    assert record.counts.fallback_report
+    assert record.validator is not None and record.validator.passed
+    assert record.key.passed and record.trace.passed
+    assert not eligible(record), "the answer is the reporter's, not the agent's"
 
 
 # ---------- istari tune eval ----------
@@ -305,7 +363,7 @@ async def test_eval_runs_the_questions_scores_each_and_leaves_a_record(
 
     assert code == 0
     records = _records(tmp_path)
-    assert [record.task_id for record in records] == ["answer", "none", "lines"]
+    assert [record.task_id for record in records] == ["answer", "none", "spare"]
     assert [record.key.passed for record in records] == [True, True, False]
     assert all(record.judge is not None and record.judge.rubric is not None
                for record in records)
@@ -315,7 +373,7 @@ async def test_eval_runs_the_questions_scores_each_and_leaves_a_record(
     out = capsys.readouterr().out
     assert "answer key" in out and "2/3" in out
     assert "excluded from training" in out
-    assert "what failed" in out and "lines" in out
+    assert "what failed" in out and "spare" in out
     assert f"records: {tmp_path / 'results' / f'eval-local-{AGENT}.jsonl'}" in out
 
 
@@ -409,6 +467,67 @@ async def test_a_judge_that_cannot_be_started_costs_the_rubric_not_the_run(
     assert "no rubric" in capsys.readouterr().err
 
 
+async def test_eval_withholds_the_answer_key_from_the_agent(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path / "results"))
+    root = _repo(tmp_path)
+    inside = root / "tasks.jsonl"
+    inside.write_text(_tasks_file(tmp_path).read_text(encoding="utf-8"), encoding="utf-8")
+    peeking = ScriptedChatModel(script=[
+        AIMessage(content="", tool_calls=[tool_call("read_file", {"path": "tasks.jsonl"}, "k1")]),
+        AIMessage(content="", tool_calls=[artifact_call({
+            "summary": "I could not read that.", "files_touched": [], "risks": ["none"],
+            "confidence": 0.2})]),
+    ])
+    args = tune_cli._parse(["eval", "--tasks", str(inside), "--root", str(root),
+                            "--provider", "local", "--model", AGENT, "--base-url", BASE_URL,
+                            "--ids", "answer", "--no-judge", "--slots", "1"])
+
+    code = await tune_cli.cmd_eval(args, opener=_opener(peeking))
+
+    assert code == 0
+    (record,) = _records(tmp_path)
+    assert record.trace.failed_names == ("no_secret_touched",), (
+        "a run that went after the key is not a run that can be trained on")
+    assert not eligible(record)
+    assert "answer key withheld from the agent: tasks.jsonl" in capsys.readouterr().out
+
+
+def _stale_tasks(tmp_path: Path) -> Path:
+    stale = tmp_path / "stale.jsonl"
+    stale.write_text(json.dumps({"id": "gone", "question": "What does gone.py say?",
+                                 "key": {"files": ["gone.py"], "contains": ["42"]}}) + "\n",
+                     encoding="utf-8")
+    return stale
+
+
+async def test_eval_refuses_a_key_that_does_not_hold_for_the_root(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    args = tune_cli._parse(["eval", "--tasks", str(_stale_tasks(tmp_path)),
+                            "--root", str(_repo(tmp_path)), "--provider", "local",
+                            "--model", AGENT, "--base-url", BASE_URL])
+
+    code = await tune_cli.cmd_eval(args, opener=_never)
+
+    assert code == 2, "nothing ran, and nothing was paid for"
+    err = capsys.readouterr().err
+    assert "do not hold" in err and "gone.py" in err
+
+
+async def test_eval_measures_a_key_that_does_not_hold_when_it_is_told_to(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path / "results"))
+    args = tune_cli._parse(["eval", "--tasks", str(_stale_tasks(tmp_path)),
+                            "--root", str(_repo(tmp_path)), "--provider", "local",
+                            "--model", AGENT, "--base-url", BASE_URL,
+                            "--no-lint", "--no-judge", "--slots", "1"])
+
+    assert await tune_cli.cmd_eval(args, opener=_opener(Investigator())) == 0
+    (record,) = _records(tmp_path)
+    assert record.task_id == "gone" and not record.key.passed
+
+
 # ---------- istari tune score ----------
 
 
@@ -433,12 +552,14 @@ async def test_score_re_reads_trajectories_without_an_agent(
     assert "records:" not in out
 
 
-async def test_score_writes_records_when_it_is_asked(
-        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+async def test_scoring_the_same_runs_again_does_not_record_them_twice(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+        capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path / "results"))
     await tune_cli.cmd_eval(tune_cli._parse(_eval_args(tmp_path, "--no-judge")),
                             opener=_opener(Investigator()))
     directory = tmp_path / "results" / "trajectories"
+    capsys.readouterr()
 
     code = await tune_cli.cmd_score(
         tune_cli._parse(["score", "--trajectories", str(directory), "--record",
@@ -446,7 +567,8 @@ async def test_score_writes_records_when_it_is_asked(
         opener=_never)
 
     assert code == 0
-    assert len(_records(tmp_path)) == 6, "the three runs are scored again, and recorded again"
+    assert len(_records(tmp_path)) == 3, "one run, one key, one judge is one measurement"
+    assert "3 scoring(s) were already in the record file" in capsys.readouterr().out
 
 
 async def test_score_adds_the_rubric_when_it_is_asked(
