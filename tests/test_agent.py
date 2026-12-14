@@ -268,7 +268,7 @@ async def test_the_reserve_follows_what_a_call_may_produce(tmp_path: Path) -> No
     assert run.stopped == "answered" and run.artifact is not None
 
 
-async def test_a_model_that_reports_no_usage_is_not_guarded(tmp_path: Path) -> None:
+async def test_a_model_that_reports_no_usage_is_measured_by_estimate(tmp_path: Path) -> None:
     model = ScriptedChatModel(script=[
         AIMessage(content="", tool_calls=[_read()]),
         AIMessage(content="", tool_calls=[artifact_call(_artifact_args())]),
@@ -278,8 +278,26 @@ async def test_a_model_that_reports_no_usage_is_not_guarded(tmp_path: Path) -> N
                           ctx_per_slot=8192)
 
     assert not [step for step in run.steps if isinstance(step, LimitStep)], \
-        "with nothing to measure there is nothing to refuse"
+        "the estimate leaves room in an 8,192 slot for a run this short"
     assert run.stopped == "answered"
+
+
+async def test_a_model_that_reports_no_usage_is_still_kept_inside_its_slot(
+        tmp_path: Path) -> None:
+    """Nothing to measure is not nothing to guard: the transcript is measured."""
+    model = ScriptedChatModel(script=[
+        AIMessage(content="", tool_calls=[_read()]),
+        AIMessage(content="", tool_calls=[artifact_call(_artifact_args())]),
+    ])
+
+    run = await run_agent(model, _long_task(), _repo(tmp_path), max_steps=4, ctx_per_slot=4096)
+
+    notes = [step.detail for step in run.steps if isinstance(step, LimitStep)]
+    assert len(notes) == 1 and CONTEXT_REFUSED in notes[0] and "estimated" in notes[0]
+    assert not [step for step in run.steps
+                if isinstance(step, ToolResultStep) and step.name == "read_file"], \
+        "the estimate says the slot cannot hold the result, so the read never ran"
+    assert run.stopped == "answered" and run.artifact is not None
 
 
 # ---------- the backstop counts what the graph really runs ----------

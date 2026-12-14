@@ -25,15 +25,27 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def default_threads() -> int:
+    """How many threads a server gets when the caller names none: the physical cores.
+
+    12 on the box this was measured on, where all 24 logical CPUs collapsed
+    generation throughput ~13x (19.5 -> 1.48 tok/s). A machine with a different
+    core count should not be handed that machine's number, so this asks the
+    machine. The 12 is what a machine that will not say falls back to.
+    """
+    return psutil.cpu_count(logical=False) or 12
+
+
 @dataclass(slots=True)
 class ServerConfig:
     model: Path
     port: int
     slots: int = 1
     ctx_per_slot: int = 4096
-    # 12, not 24: this box has 12 physical cores. Using all 24 logical CPUs
-    # collapsed generation throughput ~13x (19.5 -> 1.48 tok/s, measured).
-    threads: int = 12
+    # The physical cores, not the logical ones: on this box using all 24
+    # logical CPUs collapsed generation throughput ~13x (19.5 -> 1.48 tok/s,
+    # measured).
+    threads: int = field(default_factory=default_threads)
     threads_batch: int | None = None
     kv_quant: str = "f16"
     # None leaves flash-attn on llama.cpp's own default. Measured on this box:

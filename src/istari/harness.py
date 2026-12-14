@@ -34,6 +34,7 @@ from istari.agent.stream import StreamEvent, TokenSink
 from istari.agent.trajectory import TrajectoryWriter, serving_info
 from istari.agent.validate import Verdict, validate_artifact
 from istari.bench import fetch as fetch_mod
+from istari.bench.server import default_threads
 from istari.swarm.journal import Journal
 from istari.swarm.scheduler import (
     DEFAULT_SCHEMA_TOKENS,
@@ -115,7 +116,7 @@ class Harness:
 
     def __init__(self, config: ProviderConfig, model: BaseChatModel, root: Path, *,
                  steps: int = DEFAULT_MAX_STEPS, slots: int = 4,
-                 threads: int = 12,
+                 threads: int = default_threads(),
                  ctx_per_slot: int = 8192, max_tokens: int = DEFAULT_MAX_TOKENS,
                  journal: Journal | None = None,
                  trajectories: Path | None = None,
@@ -225,7 +226,8 @@ class Harness:
 @asynccontextmanager
 async def open_harness(config: ProviderConfig, *, base_url: str | None = None,
                        root: str | Path = ".", steps: int = DEFAULT_MAX_STEPS,
-                       slots: int = 4, threads: int = 12, ctx_per_slot: int = 8192,
+                       slots: int = 4, threads: int = default_threads(),
+                       ctx_per_slot: int = 8192,
                        timeout_s: float = DEFAULT_TIMEOUT_S,
                        max_retries: int = DEFAULT_MAX_RETRIES,
                        max_tokens: int = DEFAULT_MAX_TOKENS, temperature: float = 0.0,

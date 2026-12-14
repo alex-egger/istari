@@ -200,10 +200,10 @@ def build_loop_agent(model: BaseChatModel, tools: Sequence[BaseTool], *, charter
     without it, nothing does.
 
     With on_token the run is watched as it happens: the sink is told when each
-    model call starts and finishes, and is given its output as it arrives. A
-    stream may report no usage, so the context budget then measures the
-    transcript itself. Without a sink nothing streams and nothing is estimated:
-    the model is called as it always was.
+    model call starts and finishes, and is given its output as it arrives.
+    Without a sink nothing streams, and the model is called as it always was.
+    Either way a call that reports no usage leaves the context budget on its
+    own measurement of the transcript.
     """
     names = [tool.name for tool in tools]
     middleware: list[AgentMiddleware[Any, Any, Any]] = [
@@ -213,8 +213,7 @@ def build_loop_agent(model: BaseChatModel, tools: Sequence[BaseTool], *, charter
         reserve = max_tokens + int(ctx_per_slot * RESULT_SHARE) + SLACK_TOKENS
         middleware.append(ContextBudgetMiddleware(
             ctx_per_slot, names, reserve_tokens=reserve,
-            overhead_tokens=prompt_tokens(charter, tools, schema),
-            estimate=on_token is not None))
+            overhead_tokens=prompt_tokens(charter, tools, schema)))
     if on_token is not None:
         middleware += [ModelCallMiddleware(on_token), StreamUsageMiddleware()]
     return create_agent(

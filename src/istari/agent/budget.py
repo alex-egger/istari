@@ -181,29 +181,30 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState[Any], ContextT, Respons
     usage of a model call does not include the tool results that call is about
     to produce - the per-result budget in the tools is what bounds them.
 
-    A model that reports no usage is not measured, unless estimate is set: a
-    streamed call may report none, and a run that is watched rather than
-    recorded still has to stay inside its slot.
+    A model that reports no usage is measured by estimate: a streamed call may
+    report none, and a run nobody is watching still has to stay inside its
+    slot. The estimate is what a prompt costs before its transcript - the
+    charter and the tool schemas - plus what the transcript renders to, and a
+    decision taken on that number says so.
     """
 
     def __init__(self, ctx_per_slot: int, tool_names: Iterable[str], *,
                  reserve_tokens: int, warn_tokens: int = WARN_TOKENS,
-                 overhead_tokens: int = 0, estimate: bool = False) -> None:
+                 overhead_tokens: int = 0) -> None:
         super().__init__()
         self.ctx_per_slot = ctx_per_slot
         self.tool_names = frozenset(tool_names)
         self.reserve = reserve_tokens
         self.warn_tokens = warn_tokens
         self.overhead_tokens = overhead_tokens
-        self.estimate = estimate
         self._warned = False
 
     def _reading(self, message: AIMessage | None,
                  messages: Sequence[BaseMessage]) -> ContextReading | None:
         """What is left of the slot after the reserve, or None when nothing can be measured.
 
-        The model reports what a call was sent. A streamed call may report
-        nothing - the endpoint does not know stream_options, or refused it - and
+        The model reports what a call was sent. A call may report nothing - a
+        stream whose endpoint does not know stream_options, or refused it - and
         then the transcript is measured instead, prompt and all, so the budget
         still bounds the run. A decision taken on that number says so.
         """
@@ -213,8 +214,6 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState[Any], ContextT, Respons
         used = usage.get("input_tokens") if isinstance(usage, dict) else None
         if isinstance(used, int):
             return ContextReading(remaining=self.ctx_per_slot - used - self.reserve)
-        if not self.estimate:
-            return None
         spent = self.overhead_tokens + transcript_tokens(messages)
         return ContextReading(remaining=self.ctx_per_slot - spent - self.reserve, estimated=True)
 

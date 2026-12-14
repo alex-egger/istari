@@ -12,8 +12,6 @@ import asyncio
 import time
 from contextlib import ExitStack
 
-import psutil
-
 from istari.results import append_cell, results_path
 
 from .. import corpus as corpus_mod
@@ -26,7 +24,7 @@ def cmd_scale(args: argparse.Namespace) -> int:
     """Compare one wide server against several narrow ones at equal load."""
     path = fetch_mod.resolve(args.model)
     corpus = corpus_mod.build_corpus(n=args.requests, shared_prefix=not args.no_shared_prefix)
-    cores = psutil.cpu_count(logical=False) or 12
+    cores = server_mod.default_threads()
     out = results_path(f"{args.model}-scale.jsonl")
 
     header = (f"{'topology':<10} {'inst':>4} {'slots':>5} {'thr':>4} {'conc':>5} "

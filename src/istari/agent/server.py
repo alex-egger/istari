@@ -18,10 +18,11 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from istari.bench import server as server_mod
+from istari.bench.server import default_threads
 
 
 @asynccontextmanager
-async def serve(weights: Path, *, slots: int = 4, threads: int = 12,
+async def serve(weights: Path, *, slots: int = 4, threads: int = default_threads(),
                 ctx_per_slot: int = 8192,
                 log_path: Path | None = None) -> AsyncGenerator[str]:
     """Run one server on these weights for the duration of the block.

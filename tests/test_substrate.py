@@ -16,7 +16,7 @@ import pytest
 import stub_server
 
 from istari.bench import telemetry as tel
-from istari.bench.server import LlamaServer, ServerConfig, free_port
+from istari.bench.server import LlamaServer, ServerConfig, default_threads, free_port
 
 
 def cfg(**kw: Any) -> ServerConfig:
@@ -33,9 +33,21 @@ def test_total_context_is_slots_times_per_slot():
 
 def test_defaults_reflect_measured_findings():
     c = cfg()
-    assert c.threads == 12        # 24 logical CPUs collapsed generation ~13x
+    assert c.threads == default_threads()  # physical cores: 24 logical CPUs collapsed generation ~13x
     assert c.kv_quant == "f16"    # q8_0 cost ~10% of prompt throughput
     assert c.flash_attn is None   # forcing it on cost ~18% of prompt throughput
+
+
+def test_threads_default_to_the_physical_cores(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(psutil, "cpu_count", lambda logical=True: 16 if logical else 8)
+
+    assert default_threads() == 8, "12 is this box's number, not every machine's"
+
+
+def test_a_machine_that_will_not_say_falls_back_to_twelve(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(psutil, "cpu_count", lambda logical=True: None)
+
+    assert default_threads() == 12
 
 
 def test_flash_attn_omitted_unless_requested():

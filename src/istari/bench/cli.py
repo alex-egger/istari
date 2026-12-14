@@ -19,6 +19,7 @@ from .commands.report import cmd_report
 from .commands.scale import cmd_scale
 from .commands.verify import cmd_verify
 from .models import MODELS, SETS
+from .server import default_threads
 
 
 def _add_model(parser: argparse.ArgumentParser) -> None:
@@ -45,7 +46,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("verify", help="run the tool-calling gate against a downloaded model")
     _add_model(p)
     p.add_argument("--ctx", type=int, default=8192)
-    p.add_argument("--threads", type=int, default=12)
+    p.add_argument("--threads", type=int, default=default_threads(),
+                   help="threads the server gets; default the physical cores")
     _add_kv_flags(p)
     p.add_argument("--slots", type=int, default=1,
                    help="llama-server slots; verdicts may be config-sensitive")
@@ -59,7 +61,8 @@ def main(argv: list[str] | None = None) -> int:
     _add_model(p)
     p.add_argument("--slots", default="1,2,4")
     p.add_argument("--concurrency", default="1,2,4,8")
-    p.add_argument("--threads", type=int, default=12)
+    p.add_argument("--threads", type=int, default=default_threads(),
+                   help="threads the server gets; default the physical cores")
     _add_kv_flags(p)
     p.add_argument("--ctx-per-slot", type=int, default=4096)
     p.add_argument("--requests", type=int, default=20)
@@ -72,7 +75,8 @@ def main(argv: list[str] | None = None) -> int:
     _add_model(p)
     p.add_argument("--prompt", type=int, default=2048)
     p.add_argument("--gen", type=int, default=512)
-    p.add_argument("--threads", default="12")
+    p.add_argument("--threads", default=str(default_threads()),
+                   help="comma-separated thread counts to sweep; default the physical cores")
     p.add_argument("--reps", type=int, default=3)
     _add_kv_flags(p, kv_help="f16 | q8_0 | q4_0")
     p.set_defaults(func=cmd_raw)

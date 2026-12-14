@@ -27,6 +27,7 @@ from istari.agent.react import DEFAULT_MAX_STEPS
 from istari.agent.schema import StopReason
 from istari.agent.trace import StreamPrinter
 from istari.agent.validate import Verdict
+from istari.bench.server import default_threads
 from istari.tokens import DEFAULT_MAX_TOKENS
 
 
@@ -74,7 +75,8 @@ def add_serving_args(parser: argparse.ArgumentParser, *, slots_help: str | None 
                      ctx_help: str | None = None) -> None:
     """How to start the local server, when one is started at all."""
     parser.add_argument("--slots", type=int, default=4, help=slots_help)
-    parser.add_argument("--threads", type=int, default=12)
+    parser.add_argument("--threads", type=int, default=default_threads(),
+                        help="threads the local server gets; default the physical cores")
     parser.add_argument("--ctx-per-slot", type=int, default=8192, help=ctx_help)
 
 

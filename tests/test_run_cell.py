@@ -415,7 +415,7 @@ def test_cmd_scale_writes_one_row_per_topology(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(fetch_mod, "resolve", lambda *a, **kw: Path("/tmp/m.gguf"))
     monkeypatch.setattr(server_mod, "server_for", factory)
     monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
-    monkeypatch.setattr(scale_cmd, "psutil", SimpleNamespace(cpu_count=lambda logical=True: 12))
+    monkeypatch.setattr(server_mod, "default_threads", lambda: 12)
 
     args = argparse.Namespace(model=MODEL, topology="1x2,2x1", concurrency=2,
                               ctx_per_slot=4096, kv_quant="f16", flash_attn=None,
@@ -453,7 +453,7 @@ def test_scale_runs_with_the_default_topology(monkeypatch, tmp_path):
     monkeypatch.setattr(fetch_mod, "resolve", lambda *a, **kw: Path("/tmp/m.gguf"))
     monkeypatch.setattr(server_mod, "server_for", factory)
     monkeypatch.setenv("ISTARI_RESULTS_DIR", str(tmp_path))
-    monkeypatch.setattr(scale_cmd, "psutil", SimpleNamespace(cpu_count=lambda logical=True: 12))
+    monkeypatch.setattr(server_mod, "default_threads", lambda: 12)
 
     assert cli_mod.main(["scale", "--model", MODEL, "--requests", "2", "--warmup", "0"]) == 0
 

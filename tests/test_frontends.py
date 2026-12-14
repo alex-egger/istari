@@ -19,6 +19,7 @@ from istari.agent.record import RunRecord
 from istari.agent.schema import AgentRun
 from istari.agent.validate import Finding, Verdict
 from istari.bench import fetch as fetch_mod
+from istari.bench.server import default_threads
 from istari.builder import cli as build_cli
 from istari.builder.record import BuildRecord
 from istari.swarm import cli as swarm_cli
@@ -39,7 +40,7 @@ def test_the_three_front_ends_share_their_model_and_serving_defaults() -> None:
     for args in parsed:
         assert (args.provider, args.model, args.base_url) == (None, None, None)
         assert args.steps == DEFAULT_MAX_STEPS
-        assert (args.slots, args.threads, args.ctx_per_slot) == (4, 12, 8192)
+        assert (args.slots, args.threads, args.ctx_per_slot) == (4, default_threads(), 8192)
         assert (args.max_tokens, args.temperature) == (DEFAULT_MAX_TOKENS, 0.0)
     assert swarm_cli._parse(["q1", "q2"]).task == ["q1", "q2"]
 
