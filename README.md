@@ -49,7 +49,7 @@ run against the live API.
 | opt-in trajectory capture for every front end, with secrets withheld and the withholding recorded | a training run: no SFT, DPO or GRPO has been done |
 | a 78-question set about this repository, with deterministic answer keys and a linter for them | |
 | an evaluation that scores a model on that set: trajectory checks, and a rubric judge for what a key cannot decide | |
-| 592 tests, CI on 3.13, 3.14 and 3.15, ruff and ty clean | |
+| 642 tests, CI on 3.13, 3.14 and 3.15, ruff and ty clean | |
 
 ## Install
 
