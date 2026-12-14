@@ -6,12 +6,15 @@ fails the gate is unusable however fast it is. A model that is fast but needs
 measured on a throttled cell was measured on a machine that was not itself.
 
 Cells are deduplicated to the newest row per measured configuration - model,
-topology, slots and concurrency - so a results directory holding several
-generations of the same sweep still ranks from the latest measurement rather
-than from whichever file sorts first, while the four topologies of one `scale`
-run stay four measurements. A topology row ranks with its slots and concurrency
-summed over its instances and its memory summed the same way; reading the plain
-cell keys off it gave a rate per GB of zero.
+topology, slots, concurrency, and how the server was run and on what - so a
+results directory holding several generations of the same sweep still ranks
+from the latest measurement rather than from whichever file sorts first, while
+the four topologies of one `scale` run stay four measurements. A configuration
+measured more than once keeps every run and the row says what they spanned: two
+runs of one shape a factor of two apart are the reason a single number should
+not be trusted, and dropping the older one hid that. A topology row ranks with
+its slots and concurrency summed over its instances and its memory summed the
+same way; reading the plain cell keys off it gave a rate per GB of zero.
 
 A row is ranked by a *usable* cell: one that produced content on a machine the
 telemetry did not flag as throttled. The faster cell that was passed over is
@@ -120,7 +123,10 @@ def _identity(cell: dict) -> tuple:
 
     A topology row carries no `slots` and no `concurrency` - it has instances
     and slots per instance - so keying on those two alone collapsed 1x4, 2x2,
-    4x1 and 2x2@12 into one row and silently dropped three measurements.
+    4x1 and 2x2@12 into one row and silently dropped three measurements. The
+    same is true of how the server was run and on what: a cell at 8 threads and
+    one at 12, or one with a q8_0 KV cache and one with f16, are different
+    measurements, and neither is a re-run of the other.
     """
     return (
         cell.get("model"),
@@ -129,23 +135,35 @@ def _identity(cell: dict) -> tuple:
         cell.get("slots"),
         cell.get("concurrency"),
         cell.get("total_concurrency"),
+        cell.get("threads"),
+        cell.get("threads_per_instance"),
+        cell.get("ctx_total"),
+        cell.get("kv_quant"),
+        cell.get("hardware"),
     )
+
+
+def by_identity(cells: list[dict]) -> dict[tuple, list[dict]]:
+    """Every cell grouped by the configuration it measured, oldest first.
+
+    Nothing is dropped: a configuration measured more than once keeps all of
+    its runs, because the spread between them is what says how far a single
+    number can be trusted.
+    """
+    groups: dict[tuple, list[dict]] = {}
+    for cell in sorted(cells, key=lambda c: c.get("at", 0)):
+        groups.setdefault(_identity(cell), []).append(cell)
+    return groups
 
 
 def dedupe_newest(cells: list[dict]) -> list[dict]:
     """One row per measured configuration: the most recent.
 
-    The configuration is the model plus the topology, slots and concurrency it
-    ran at (see _identity), not the model plus two keys only bench cells happen
-    to carry.
+    The configuration is the model, the shape it ran at and how it was served
+    (see _identity), not the model plus two keys only bench cells happen to
+    carry.
     """
-    newest: dict[tuple, dict] = {}
-    for cell in cells:
-        key = _identity(cell)
-        current = newest.get(key)
-        if current is None or cell.get("at", 0) >= current.get("at", 0):
-            newest[key] = cell
-    return list(newest.values())
+    return [group[-1] for group in by_identity(cells).values()]
 
 
 def _verdict_slots(path: Path, data: dict) -> int:
@@ -282,7 +300,8 @@ def best_cell(cells: list[dict]) -> dict | None:
 
 def rank(results: Path, hw: fit_mod.Hardware | None = None,
          paths: dict[str, Path] | None = None, ctx_per_slot: int = 4096) -> list[Row]:
-    cells = dedupe_newest(load_cells(results))
+    groups = by_identity(load_cells(results))
+    cells = [group[-1] for group in groups.values()]
     verdicts = load_verdicts(results)
     by_model: dict[str, list[dict]] = {}
     for cell in cells:
@@ -297,6 +316,11 @@ def rank(results: Path, hw: fit_mod.Hardware | None = None,
         throttled = [c for c in model_cells if _throttled(c)]
         if throttled:
             notes.append(f"{len(throttled)}/{len(model_cells)} cells flagged throttled")
+        runs = groups.get(_identity(best), []) if best is not None else []
+        if len(runs) > 1:
+            rates = sorted(float(run.get("output_tok_s", 0.0)) for run in runs)
+            notes.append(f"measured {len(runs)} times, {rates[0]:.1f} to {rates[-1]:.1f} "
+                         f"out tok/s; the newest ranks")
         if best is None:
             notes.append("no throughput cells")
         if shape.note:

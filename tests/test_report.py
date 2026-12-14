@@ -129,6 +129,28 @@ def test_dedupe_still_keeps_the_newest_run_of_one_topology():
     assert [c["output_tok_s"] for c in report.dedupe_newest([older, newer])] == [30.0]
 
 
+def test_cells_that_differ_in_how_they_were_served_are_not_duplicates():
+    served = {"threads": 12, "ctx_total": 8192, "kv_quant": "f16", "hardware": "this box"}
+    kept = report.dedupe_newest([
+        cell(**served),
+        cell(**{**served, "kv_quant": "q8_0"}),
+        cell(**{**served, "threads": 8}),
+        cell(**{**served, "ctx_total": 4096}),
+        cell(**{**served, "hardware": "another box"}),
+    ])
+
+    assert len(kept) == 5, "a different KV cache, thread count, context or machine is not a re-run"
+
+
+def test_a_repeated_configuration_reports_its_spread(tmp_path):
+    write_jsonl(tmp_path / "m.jsonl", [cell(out=11.97, at=1.0), cell(out=6.54, at=2.0)])
+
+    row = report.rank(tmp_path)[0]
+
+    assert row.out_tok_s == 6.54, "the newest run still ranks"
+    assert any("measured 2 times, 6.5 to 12.0 out tok/s" in note for note in row.notes)
+
+
 def test_a_topology_row_ranks_with_its_own_slots_concurrency_and_memory(tmp_path):
     write_jsonl(tmp_path / "m-scale.jsonl",
                 [topology_row(topology="2x2", out=15.67, rss=11.43, concurrency=4)])
