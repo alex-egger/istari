@@ -138,3 +138,129 @@ async def test_drain_refuses_to_reuse_an_integration_branch(tmp_path: Path) -> N
 
     with pytest.raises(GitError, match="already exists"):
         await queue.drain()
+
+
+async def test_a_failure_in_the_middle_of_a_batch_restores_the_rest_of_the_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = init_repo(tmp_path)
+    first = await _agent_branch(repo, "agent-1", "VALUE = 2\n", "a.py")
+    second = await _agent_branch(repo, "agent-2", "OTHER = 2\n", "b.py")
+    third = await _agent_branch(repo, "agent-3", "THIRD = 2\n", "c.py")
+    from istari.swarm import merge as merge_mod
+
+    real_git = merge_mod.git
+    merges = 0
+
+    async def flaky(*args: str, cwd: Path, check: bool = True) -> str:
+        nonlocal merges
+        if args[:1] == ("merge",) and args[1] != "--abort":
+            merges += 1
+            if merges == 2:
+                raise RuntimeError("the caller's sink blew up")
+        return await real_git(*args, cwd=cwd, check=check)
+
+    monkeypatch.setattr(merge_mod, "git", flaky)
+    queue = MergeQueue(repo, "main")
+    for branch in (first, second, third):
+        await queue.submit(branch, _verdict(True))
+
+    with pytest.raises(RuntimeError, match="sink blew up"):
+        await queue.drain()
+
+    outcomes = await queue.drain()
+    assert [o.branch for o in outcomes] == [second, third]
+    assert [o.state for o in outcomes] == ["merged", "merged"]
+
+
+async def test_an_unexpected_failure_mid_batch_keeps_every_unmerged_branch_queued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = init_repo(tmp_path)
+    first = await _agent_branch(repo, "agent-1", "VALUE = 2\n")
+    second = await _agent_branch(repo, "agent-2", "VALUE = 3\n")
+    third = await _agent_branch(repo, "agent-3", "OTHER = 3\n", "b.py")
+    queue = MergeQueue(repo, "main")
+
+    async def refuse_abort(path: Path) -> bool:
+        return False
+
+    monkeypatch.setattr(queue, "_abort", refuse_abort)
+    for branch in (first, second, third):
+        await queue.submit(branch, _verdict(True))
+
+    outcomes = await queue.drain()
+    assert [o.branch for o in outcomes] == [first, second]
+    assert [o.state for o in outcomes] == ["merged", "failed"]
+
+    remaining = await queue.drain()
+    assert [o.branch for o in remaining] == [third]
+    assert [o.state for o in remaining] == ["merged"]
+
+
+async def test_a_merge_that_never_started_is_failed_not_a_failed_abort(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    tree = run_git(repo, "rev-parse", "main^{tree}").strip()
+    root = run_git(repo, "commit-tree", tree, "-m", "unrelated").strip()
+    run_git(repo, "branch", "unrelated", root)
+    queue = MergeQueue(repo, "main", integration="istari/test-integration")
+    await queue.submit("unrelated", _verdict(True))
+
+    (outcome,) = await queue.drain()
+
+    assert outcome.state == "failed"
+    assert "unrelated histories" in outcome.detail
+    assert "no merge was in progress" in outcome.detail
+    assert "could not abort" not in outcome.detail
+
+
+def test_the_conflict_detail_keeps_the_explanatory_tail() -> None:
+    body = "\n".join(
+        [f"Auto-merging f{i}.py\nCONFLICT (content): Merge conflict in f{i}.py" for i in range(6)]
+        + ["Automatic merge failed; fix conflicts and then commit the result."])
+    exc = GitError(("merge",), 1, "", body)
+
+    detail = MergeQueue._conflict_detail(exc)
+
+    assert detail.endswith("Automatic merge failed; fix conflicts and then commit the result.")
+    assert "CONFLICT" in detail
+
+
+async def test_two_runs_get_different_integration_branches(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    first = await _agent_branch(repo, "agent-1", "VALUE = 2\n")
+    second = await _agent_branch(repo, "agent-2", "OTHER = 2\n", "b.py")
+    one = MergeQueue(repo, "main")
+    two = MergeQueue(repo, "main")
+
+    await one.submit(first, _verdict(True))
+    await one.drain()
+    await two.submit(second, _verdict(True))
+    await two.drain()
+
+    assert one.last_integration is not None and two.last_integration is not None
+    assert one.last_integration != two.last_integration
+
+
+async def test_a_held_merge_lock_fails_clearly_and_keeps_the_branch_queued(
+    tmp_path: Path,
+) -> None:
+    import fcntl
+    import os
+
+    repo = init_repo(tmp_path)
+    branch = await _agent_branch(repo, "agent-1", "VALUE = 2\n")
+    queue = MergeQueue(repo, "main", integration="istari/test-integration", lock_timeout=0.1)
+    await queue.submit(branch, _verdict(True))
+    lock_path = repo / ".git" / "istari-merge.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        with pytest.raises(GitError, match="holding the lock"):
+            await queue.drain()
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    (outcome,) = await queue.drain()
+    assert outcome.state == "merged"
