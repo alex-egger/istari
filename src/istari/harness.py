@@ -118,6 +118,7 @@ class Harness:
                  steps: int = DEFAULT_MAX_STEPS, slots: int = 4,
                  threads: int = default_threads(),
                  ctx_per_slot: int = 8192, max_tokens: int = DEFAULT_MAX_TOKENS,
+                 checkpoint: bool = False,
                  journal: Journal | None = None,
                  trajectories: Path | None = None,
                  deny: Sequence[str] = ()) -> None:
@@ -129,6 +130,7 @@ class Harness:
         self.threads = threads
         self.ctx_per_slot = ctx_per_slot
         self.max_tokens = max_tokens
+        self.checkpoint = checkpoint
         self.journal = journal
         self.trajectories = trajectories
         self.deny = tuple(deny)
@@ -154,7 +156,7 @@ class Harness:
         run = await run_agent(self.model, task, self.root, max_steps=self.steps,
                               on_step=on_step, on_token=on_token, trajectory=writer,
                               ctx_per_slot=self.ctx_per_slot, max_tokens=self.max_tokens,
-                              deny=self.deny)
+                              deny=self.deny, checkpoint=self.checkpoint)
         verdict = validate_artifact(run.artifact, self.root, steps=run.steps)
         if writer is not None:
             # The verdict is the harness's rather than the loop's, so it is
@@ -206,7 +208,8 @@ class Harness:
                                   on_step=_tagged(on_step, task.id),
                                   on_token=_tagged(on_token, task.id),
                                   trajectory=writer, ctx_per_slot=self.ctx_per_slot,
-                                  max_tokens=self.max_tokens, deny=self.deny)
+                                  max_tokens=self.max_tokens, deny=self.deny,
+                                  checkpoint=self.checkpoint)
             verdict = validate_artifact(run.artifact, Path(task.root), steps=run.steps)
             if writer is not None:
                 await writer.verdict(verdict)
@@ -233,6 +236,7 @@ async def open_harness(config: ProviderConfig, *, base_url: str | None = None,
                        timeout_s: float = DEFAULT_TIMEOUT_S,
                        max_retries: int = DEFAULT_MAX_RETRIES,
                        max_tokens: int = DEFAULT_MAX_TOKENS, temperature: float = 0.0,
+                       checkpoint: bool = False,
                        journal: Journal | None = None,
                        trajectories: Path | None = None,
                        deny: Sequence[str] = (),
@@ -265,8 +269,10 @@ async def open_harness(config: ProviderConfig, *, base_url: str | None = None,
             local = resolve_config("local", config.model, url)
             yield Harness(local, build(local), resolved, steps=steps, slots=slots,
                           threads=threads, ctx_per_slot=ctx_per_slot, max_tokens=max_tokens,
-                          journal=journal, trajectories=trajectories, deny=deny)
+                          checkpoint=checkpoint, journal=journal, trajectories=trajectories,
+                          deny=deny)
     else:
         yield Harness(config, build(config), resolved, steps=steps, slots=slots,
                       threads=threads, ctx_per_slot=ctx_per_slot, max_tokens=max_tokens,
-                      journal=journal, trajectories=trajectories, deny=deny)
+                      checkpoint=checkpoint, journal=journal, trajectories=trajectories,
+                      deny=deny)

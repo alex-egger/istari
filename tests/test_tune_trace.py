@@ -16,10 +16,11 @@ import pytest
 from fake_chat import ScriptedChatModel, artifact_call, tool_call
 from langchain_core.messages import AIMessage
 
-from istari.agent.budget import BUDGET_REFUSED, CONTEXT_REFUSED
+from istari.agent.budget import BUDGET_REFUSED, CHECKPOINT_STOPPED, CONTEXT_REFUSED
 from istari.agent.react import run_agent
 from istari.agent.schema import StopReason
 from istari.agent.trajectory import (
+    Checkpoint,
     Message,
     RunEnd,
     RunStart,
@@ -279,6 +280,45 @@ def test_a_call_the_context_budget_refused_is_counted_as_its_own_thing() -> None
     assert counts.tool_errors == 0, "a refusal by a budget is not a tool the model misused"
 
 
+def test_a_call_a_segment_ended_before_it_ran_is_not_a_tool_error() -> None:
+    entries = [_start(),
+               _call(0, "read_file", path="notes.md"),
+               _result(1, "read_file", CHECKPOINT_STOPPED, status="error"),
+               Checkpoint(segment=1, summary=None, carried=["notes.md"], tokens_before=5_000,
+                          tokens_after=3_100, error="RuntimeError: too long", at=0.0),
+               _call(2, "Artifact", summary="42"),
+               RunEnd(stopped="answered", error=None, artifact=_artifact(),
+                      touched_secrets=[], at=0.0)]
+
+    counts = trace_counts(entries)
+
+    assert counts.tool_errors == 0, "the segment ended; no tool was asked and failed"
+    assert counts.tool_calls == 2
+    assert counts.checkpoints == 1
+    assert trajectory_messages(entries) == [entries[1], entries[2], entries[4]], (
+        "a boundary is not a message, and a reader that selects messages skips it")
+
+
+def test_a_call_a_segment_ended_before_is_not_one_the_budget_refused() -> None:
+    entries = [_start(budget=2),
+               _call(0, "read_file", path="notes.md"),
+               _result(1, "read_file", {"ok": True, "path": "notes.md", "content": "42"}),
+               _call(2, "read_file", path="other.md"),
+               _result(3, "read_file", CHECKPOINT_STOPPED, status="error"),
+               Checkpoint(segment=1, summary=None, carried=["notes.md"], tokens_before=5_000,
+                          tokens_after=3_100, error=None, at=0.0),
+               _call(4, "read_file", path="absent.md"),
+               _result(5, "read_file", "boom", status="error"),
+               RunEnd(stopped="answered", error=None, artifact=_artifact("notes.md"),
+                      touched_secrets=[], at=0.0)]
+
+    counts = trace_counts(entries)
+
+    assert counts.tool_errors == 1, "the budget still had a call, so this failure is the tool's"
+    assert not counts.budget_exhausted
+    assert counts.checkpoints == 1
+
+
 def test_a_tool_message_that_failed_for_another_reason_is_an_error() -> None:
     entries = _run(_call(0, "read_file", path="notes.md"),
                    _result(1, "read_file", "boom", status="error"),
@@ -430,3 +470,33 @@ async def test_a_refusal_by_the_context_budget_is_counted_from_what_the_loop_wro
     assert run.stopped == "answered", "the slot still had room for the report"
     assert counts.context_refused
     assert counts.tool_errors == 0 and counts.files_read == 0
+
+
+async def test_a_checkpoint_is_counted_from_what_the_loop_wrote(tmp_path: Path) -> None:
+    (tmp_path / "notes.md").write_text("the answer is 42\n", encoding="utf-8")
+    used = {"input_tokens": 5_000, "output_tokens": 5, "total_tokens": 5_005}
+    model = ScriptedChatModel(script=[
+        AIMessage(content="", tool_calls=[tool_call("read_file", {"path": "notes.md"}, "c1")],
+                  usage_metadata={"input_tokens": 500, "output_tokens": 5, "total_tokens": 505}),
+        AIMessage(content="", tool_calls=[tool_call("read_file", {"path": "notes.md"}, "c2")],
+                  usage_metadata=used),
+        AIMessage(content="", tool_calls=[tool_call("CheckpointSummary", {
+            "findings": [{"claim": "the answer is 42", "path": "notes.md"}],
+            "open_questions": [], "next_step": "report"}, "s1")]),
+        AIMessage(content="", tool_calls=[artifact_call({
+            "summary": "The file says the answer is 42.", "files_touched": ["notes.md"],
+            "risks": [], "confidence": 0.9})]),
+    ])
+    writer = TrajectoryWriter.create(tmp_path / "trajectories", name="agent",
+                                     task="what does notes.md say?", provider="local",
+                                     model="fake", root=tmp_path)
+
+    run = await run_agent(model, "what does notes.md say?", tmp_path, max_steps=4,
+                          trajectory=writer, ctx_per_slot=8192, checkpoint=True)
+
+    entries = read_trajectory(writer.path)
+    counts = trace_counts(entries)
+    assert run.stopped == "answered"
+    assert check_trace(entries).passed, "the read in the first context is still the evidence"
+    assert counts.checkpoints == 1
+    assert counts.tool_errors == 0 and counts.files_read == 1

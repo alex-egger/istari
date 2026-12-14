@@ -24,6 +24,14 @@ Rules:
   4. If the repository does not contain the answer, say so plainly.
 """
 
+CHECKPOINT_INSTRUCTION = """\
+This run is being continued in a new context. Everything before this point is
+what you found in the part of the investigation that has ended; write the
+summary the next part will start from. Each finding names the path it came
+from. Say what is still open, and what you were about to do next. Do not answer
+the task itself: the next part does that.
+"""
+
 REPORT_INSTRUCTION = """\
 Report what you found as a structured artifact. Cite only paths you actually
 read. Set confidence to your honest estimate that the answer is correct, and

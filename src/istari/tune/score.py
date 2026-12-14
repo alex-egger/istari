@@ -96,6 +96,7 @@ class Summary:
     context_refused: int
     context_exhausted: int
     fallback_reports: int
+    checkpoints: int
     excluded: int
 
 
@@ -205,6 +206,7 @@ def _summarise(provider: str, model: str, records: Sequence[EvalRecord]) -> Summ
         context_refused=sum(1 for record in records if record.counts.context_refused),
         context_exhausted=sum(1 for record in records if record.stopped == "context_exhausted"),
         fallback_reports=sum(1 for record in records if record.counts.fallback_report),
+        checkpoints=sum(record.counts.checkpoints for record in records),
         excluded=sum(1 for record in records if not eligible(record)),
     )
 

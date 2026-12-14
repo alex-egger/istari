@@ -22,6 +22,7 @@ from pathlib import Path
 from istari.bench.models import results_dir
 from istari.cli import (
     add_capture_args,
+    add_checkpoint_args,
     add_model_args,
     add_serving_args,
     add_stream_args,
@@ -69,6 +70,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
                      ctx_help="a ~3k prompt plus a ReAct scratchpad does not fit in 4096")
     add_capture_args(p)
     add_stream_args(p)
+    add_checkpoint_args(p)
     p.set_defaults(func=cmd_ask)
 
     p = sub.add_parser("chat", help="ask repeatedly against one running server")
@@ -78,6 +80,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
                      ctx_help="a ~3k prompt plus a ReAct scratchpad does not fit in 4096")
     add_capture_args(p)
     add_stream_args(p)
+    add_checkpoint_args(p)
     p.set_defaults(func=cmd_chat)
 
     p = sub.add_parser("tools", help="list the tools an agent is given for a root")
@@ -119,7 +122,7 @@ def _harness_kwargs(args: argparse.Namespace, root: Path) -> dict:
             "slots": args.slots, "threads": args.threads,
             "ctx_per_slot": args.ctx_per_slot, "timeout_s": args.timeout,
             "max_retries": args.retries, "max_tokens": args.max_tokens,
-            "temperature": args.temperature,
+            "temperature": args.temperature, "checkpoint": args.checkpoint,
             "trajectories": trajectories_dir(args.trajectory)}
 
 

@@ -87,6 +87,14 @@ def add_capture_args(parser: argparse.ArgumentParser) -> None:
                              "(or $ISTARI_TRAJECTORY_DIR); keeps untruncated tool results")
 
 
+def add_checkpoint_args(parser: argparse.ArgumentParser) -> None:
+    """Whether a run may move to a new context when its slot is nearly full."""
+    parser.add_argument("--checkpoint", action="store_true",
+                        help="when the slot is nearly full, summarise what the run has found "
+                             "and continue in a fresh context (up to three) instead of "
+                             "refusing further reads; each boundary costs one model call")
+
+
 def add_stream_args(parser: argparse.ArgumentParser) -> None:
     """Whether to watch a run as it happens."""
     parser.add_argument("--stream", action="store_true",

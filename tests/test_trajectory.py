@@ -28,6 +28,7 @@ from istari.agent.provider import ProviderConfig
 from istari.agent.react import run_agent
 from istari.agent.schema import StepRecord, ToolResultStep
 from istari.agent.trajectory import (
+    Checkpoint,
     Message,
     RunEnd,
     RunStart,
@@ -169,6 +170,43 @@ async def test_a_report_the_agent_made_itself_is_not_relabelled(tmp_path: Path) 
 
     named = [m for m in _messages(read_trajectory(writer.path)) if m.name == "fallback_report"]
     assert named == [], "the agent's own report is already in the transcript, as its tool call"
+
+
+async def test_a_checkpoint_is_recorded_where_it_happened(tmp_path: Path) -> None:
+    """The boundary is an entry of its own: what was carried, and what it cost."""
+    used = {"input_tokens": 5_000, "output_tokens": 9, "total_tokens": 5_009}
+    model = ScriptedChatModel(script=[
+        AIMessage(content="", tool_calls=[tool_call("read_file", {"path": "notes.md"}, "c1")],
+                  usage_metadata={"input_tokens": 500, "output_tokens": 9, "total_tokens": 509}),
+        AIMessage(content="", tool_calls=[tool_call("read_file", {"path": "notes.md"}, "c2")],
+                  usage_metadata=used),
+        AIMessage(content="", tool_calls=[tool_call("CheckpointSummary", {
+            "findings": [{"claim": "notes.md says the answer is 42", "path": "notes.md"}],
+            "open_questions": [], "next_step": "report"}, "s1")]),
+        AIMessage(content="", tool_calls=[artifact_call(_artifact())]),
+    ])
+    writer = _writer(tmp_path)
+
+    run = await run_agent(model, "what does notes.md say?", _repo(tmp_path), max_steps=4,
+                          ctx_per_slot=8192, checkpoint=True, trajectory=writer)
+
+    assert run.stopped == "answered"
+    entries = read_trajectory(writer.path)
+    start = entries[0]
+    assert isinstance(start, RunStart) and start.checkpoint
+    boundary = next(entry for entry in entries if isinstance(entry, Checkpoint))
+    assert boundary.segment == 1
+    assert boundary.summary is not None
+    assert boundary.summary["findings"][0]["path"] == "notes.md"
+    assert boundary.carried == ["notes.md"]
+    assert boundary.tokens_before == 5_000
+    assert 0 < boundary.tokens_after < boundary.tokens_before
+    assert boundary.error is None
+    messages = _messages(entries)
+    assert [m.index for m in messages] == list(range(len(messages))), (
+        "the indexes run on across the boundary rather than starting again")
+    reported = [m for m in messages if m.tool_calls and m.tool_calls[0].name == "Artifact"]
+    assert len(reported) == 1, "the report is the last thing the second context did"
 
 
 # ---------- the runs that do not end well ----------

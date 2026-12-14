@@ -15,7 +15,12 @@ from istari.agent.schema import (
     ToolResultStep,
 )
 from istari.agent.stream import CallFinished, CallStarted, Token
-from istari.agent.trace import StreamPrinter, format_step, summarise_step
+from istari.agent.trace import (
+    StreamPrinter,
+    format_step,
+    result_outcome,
+    summarise_step,
+)
 
 
 class _Terminal(io.StringIO):
@@ -59,6 +64,37 @@ def test_a_limit_note_never_reads_as_an_answer() -> None:
     assert line.startswith("  limit: ")
     assert "answer" not in line
     assert summarise_step(step).startswith("limit: ")
+
+
+# ---------- what a result says, in a line ----------
+
+def test_a_result_outcome_is_a_size_a_count_or_an_error() -> None:
+    assert result_outcome("read_file", {"ok": True, "content": "x" * 1820,
+                                        "truncated": False}) == "1,820 characters · whole file"
+    assert result_outcome("read_file", {"ok": True, "content": "x" * 2000, "truncated": True,
+                                        "next_offset": 2000}) == "2,000 characters · more at 2000"
+    assert result_outcome("read_file", {"ok": True, "already_read": True,
+                                        "next_offset": 4000}) == "already read · continue at 4000"
+    assert result_outcome("list_dir", {"ok": True, "entries": [], "total_entries": 34,
+                                       "truncated": False}) == "34 entries"
+    assert result_outcome("search", {"ok": True, "truncated": True, "matches": [
+        {"path": "a.py"}, {"path": "a.py"}, {"path": "b.py"}]}) == "3 matches in 2 files · more"
+    assert result_outcome("write_file", {"ok": True, "created": True,
+                                         "bytes_written": 1204}) == "created · 1,204 bytes"
+    assert result_outcome("edit_file", {"ok": True, "replacements": 1,
+                                        "bytes_written": 40}) == "edited · 40 bytes"
+    assert result_outcome("read_file", {"ok": False, "error": "not a file: 'x'"}) == (
+        "error: not a file: 'x'")
+
+
+def test_a_result_outcome_carries_no_content() -> None:
+    secret = "sk-must-not-be-shown"
+    outcome = result_outcome("read_file", {"ok": True, "content": secret, "truncated": False})
+
+    assert secret not in outcome, "a line about a result is not the result"
+    assert result_outcome("read_file", {"ok": True, "content": secret},
+                          withheld=True) == "content withheld"
+    assert result_outcome("read_file", None) == "", "a result that is not JSON has no line"
 
 
 # ---------- a model call, while it happens ----------

@@ -15,7 +15,7 @@ rather than in the graph state because the agent is built per run.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Final
 
 from langchain.agents.middleware.types import (
@@ -49,6 +49,10 @@ CONTEXT_WARNING: Final[str] = (
     "Harness note: about {remaining} tokens of context remain. Report as soon as "
     "you can answer; one more read may not fit.")
 
+CHECKPOINT_STOPPED: Final[str] = (
+    "Segment ended: the context is nearly full, so what this run has found is being "
+    "carried into a new one. This call was not run; ask again if you still need it.")
+
 WARN_TOKENS: Final[int] = 800
 """How much room below the reserve is still worth a warning: one more small read."""
 SLACK_TOKENS: Final[int] = 256
@@ -71,6 +75,7 @@ class ContextReading(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     remaining: int
+    used: int = 0
     estimated: bool = False
 
 
@@ -111,6 +116,11 @@ def is_context_refusal(message: BaseMessage) -> bool:
     return str(getattr(message, "content", "")).startswith(CONTEXT_REFUSED)
 
 
+def is_checkpoint_stop(message: BaseMessage) -> bool:
+    """Whether a tool message is the context budget ending a segment before this call ran."""
+    return str(getattr(message, "content", "")).startswith(CHECKPOINT_STOPPED)
+
+
 def _refusals(calls: Iterable[ToolCall], content: str) -> list[ToolMessage]:
     return [ToolMessage(content=content, tool_call_id=call["id"], name=call.get("name"),
                         status="error") for call in calls]
@@ -134,6 +144,16 @@ class InvestigationBudgetMiddleware(AgentMiddleware[AgentState[Any], ContextT, R
         self.limit = limit
         self._spent = 0
         self._refused = False
+
+    @property
+    def spent(self) -> int:
+        """Investigation calls run so far."""
+        return self._spent
+
+    @property
+    def left(self) -> int:
+        """Investigation calls the run may still make."""
+        return max(0, self.limit - self._spent)
 
     @hook_config(can_jump_to=["end"])
     def after_model(self, state: AgentState[Any], runtime: Runtime[ContextT]) -> dict[str, Any] | None:
@@ -186,18 +206,35 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState[Any], ContextT, Respons
     slot. The estimate is what a prompt costs before its transcript - the
     charter and the tool schemas - plus what the transcript renders to, and a
     decision taken on that number says so.
+
+    A segment can end here instead of being refused. With checkpoint_tokens set,
+    a call that leaves no more than that below the reserve ends the segment: the
+    calls it asked for are answered as not run, and the harness carries what the
+    segment found into a new context. The line sits above the refusal line
+    because the summary that carries a segment is a model call over the same
+    transcript, and a transcript the next call could not afford is one the
+    summary could not afford either.
+
+    can_checkpoint is asked before a segment ends. A run with no tool calls left
+    has nothing to do in a new context, and a boundary would cost it the summary
+    and the evidence together: it reports from what it still has instead.
     """
 
     def __init__(self, ctx_per_slot: int, tool_names: Iterable[str], *,
                  reserve_tokens: int, warn_tokens: int = WARN_TOKENS,
-                 overhead_tokens: int = 0) -> None:
+                 overhead_tokens: int = 0, checkpoint_tokens: int | None = None,
+                 can_checkpoint: Callable[[], bool] | None = None) -> None:
         super().__init__()
         self.ctx_per_slot = ctx_per_slot
         self.tool_names = frozenset(tool_names)
         self.reserve = reserve_tokens
         self.warn_tokens = warn_tokens
         self.overhead_tokens = overhead_tokens
+        self.checkpoint_tokens = checkpoint_tokens
+        self.can_checkpoint = can_checkpoint
         self._warned = False
+        self.checkpointed = False
+        self.checkpoint_reading: ContextReading | None = None
 
     def _reading(self, message: AIMessage | None,
                  messages: Sequence[BaseMessage]) -> ContextReading | None:
@@ -213,9 +250,10 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState[Any], ContextT, Respons
         usage = getattr(message, "usage_metadata", None)
         used = usage.get("input_tokens") if isinstance(usage, dict) else None
         if isinstance(used, int):
-            return ContextReading(remaining=self.ctx_per_slot - used - self.reserve)
+            return ContextReading(remaining=self.ctx_per_slot - used - self.reserve, used=used)
         spent = self.overhead_tokens + transcript_tokens(messages)
-        return ContextReading(remaining=self.ctx_per_slot - spent - self.reserve, estimated=True)
+        return ContextReading(remaining=self.ctx_per_slot - spent - self.reserve, used=spent,
+                              estimated=True)
 
     def before_model(self, state: AgentState[Any], runtime: Runtime[ContextT]) -> dict[str, Any] | None:
         reading = self._reading(_last_ai(state), state.get("messages", []))
@@ -233,14 +271,24 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState[Any], ContextT, Respons
                             runtime: Runtime[ContextT]) -> dict[str, Any] | None:
         return self.before_model(state, runtime)
 
+    @hook_config(can_jump_to=["end"])
     def after_model(self, state: AgentState[Any], runtime: Runtime[ContextT]) -> dict[str, Any] | None:
         message = _last_ai(state)
         reading = self._reading(message, state.get("messages", []))
-        if message is None or reading is None or reading.remaining > 0:
+        if message is None or reading is None:
             return None
         calls = _calls(message, self.tool_names)
+        if not calls:
+            return None
+        if (self.checkpoint_tokens is not None and reading.remaining <= self.checkpoint_tokens
+                and (self.can_checkpoint is None or self.can_checkpoint())):
+            self.checkpointed = True
+            self.checkpoint_reading = reading
+            return {"messages": _refusals(calls, CHECKPOINT_STOPPED), "jump_to": "end"}
+        if reading.remaining > 0:
+            return None
         content = CONTEXT_REFUSED + (ESTIMATED_NOTE if reading.estimated else "")
-        return {"messages": _refusals(calls, content)} if calls else None
+        return {"messages": _refusals(calls, content)}
 
     async def aafter_model(self, state: AgentState[Any],
                            runtime: Runtime[ContextT]) -> dict[str, Any] | None:

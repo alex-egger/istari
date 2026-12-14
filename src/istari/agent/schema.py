@@ -31,6 +31,33 @@ class Artifact(BaseModel):
                               description="Honest estimate that the answer is correct.")
 
 
+class CheckpointFinding(BaseModel):
+    """One fact a segment established, and the path it came from."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    claim: str = Field(description="One fact the segment established, in a sentence.")
+    path: str = Field(description="Repo-relative path the fact came from.")
+
+
+class CheckpointSummary(BaseModel):
+    """What one segment of a run hands to the segment that follows it.
+
+    Typed like the report, for the reason the report is typed: a summary the
+    next segment cannot read is a summary that was not written. The path on
+    every finding is what the next segment cites, because it can no longer see
+    the read that proved it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    findings: list[CheckpointFinding] = Field(
+        description="What the segment established, each with the path it came from.")
+    open_questions: list[str] = Field(
+        description="What the task still needs that the segment did not settle.")
+    next_step: str = Field(description="What the agent was about to do when the segment ended.")
+
+
 class ToolCallRecord(BaseModel):
     """One tool call the model asked for."""
 

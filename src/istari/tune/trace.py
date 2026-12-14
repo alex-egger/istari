@@ -35,9 +35,10 @@ from typing import Any, Final
 
 from pydantic import BaseModel, ConfigDict
 
-from istari.agent.budget import CONTEXT_REFUSED
+from istari.agent.budget import CHECKPOINT_STOPPED, CONTEXT_REFUSED
 from istari.agent.grounding import ReadEvidence, payload, proved_paths, relative_path
 from istari.agent.trajectory import (
+    Checkpoint,
     Message,
     RunEnd,
     RunStart,
@@ -68,7 +69,8 @@ class TraceCounts(BaseModel):
     the calls that came back as failures - a path that is not a file, a pattern
     that does not compile - and not the ones a budget refused, which are recorded
     on their own: the investigation budget under budget_exhausted, the context
-    budget under context_refused.
+    budget under context_refused. A call a segment ended before it ran is not a
+    tool that failed either; checkpoints counts the boundaries.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -79,6 +81,7 @@ class TraceCounts(BaseModel):
     budget_exhausted: bool = False
     fallback_report: bool = False
     context_refused: bool = False
+    checkpoints: int = 0
 
 
 def trajectory_start(entries: Sequence[TrajectoryEntry]) -> RunStart | None:
@@ -204,6 +207,12 @@ def trace_counts(entries: Sequence[TrajectoryEntry]) -> TraceCounts:
             continue
         if message.role != "tool":
             continue
+        if message.status == "error" and message.content.startswith(CHECKPOINT_STOPPED):
+            # The segment ended before this call ran, so the budget was never
+            # asked for it: leaving it in the count would make a budget that
+            # still has room look spent.
+            asked -= 1
+            continue
         if message.status == "error" and message.content.startswith(CONTEXT_REFUSED):
             refused_for_context = True
             continue
@@ -222,7 +231,8 @@ def trace_counts(entries: Sequence[TrajectoryEntry]) -> TraceCounts:
 
     return TraceCounts(tool_calls=requested, tool_errors=errors, files_read=len(opened),
                        budget_exhausted=exhausted, fallback_report=fallback,
-                       context_refused=refused_for_context)
+                       context_refused=refused_for_context,
+                       checkpoints=sum(1 for entry in entries if isinstance(entry, Checkpoint)))
 
 
 def _cut_result(text: str, limit: int) -> str:

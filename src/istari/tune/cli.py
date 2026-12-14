@@ -33,7 +33,12 @@ from typing import Any
 
 from istari.agent.provider import PROVIDERS
 from istari.agent.validate import Verdict
-from istari.cli import add_model_args, add_serving_args, model_config
+from istari.cli import (
+    add_checkpoint_args,
+    add_model_args,
+    add_serving_args,
+    model_config,
+)
 from istari.envfile import load as load_env_file
 
 from .judge import DEFAULT_JUDGE_MODEL, RubricJudge, rubric_digest
@@ -96,6 +101,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     add_model_args(p, steps_help="tool-call budget per question")
     add_serving_args(p,
                      slots_help="agents in flight at once; the server is started with the same count")
+    add_checkpoint_args(p)
     _add_judge_args(p, on=True)
     p.set_defaults(func=cmd_eval)
 
@@ -265,6 +271,7 @@ def _report(records: Sequence[EvalRecord]) -> None:
         print(f"    {'tool errors':<28}{summary.tool_errors}")
         print(f"    {'budget exhausted':<28}{_rate(summary.budget_exhausted, summary.runs)}")
         print(f"    {'context budget refused':<28}{_rate(summary.context_refused, summary.runs)}")
+        print(f"    {'checkpoints taken':<28}{summary.checkpoints}")
         print(f"    {'context exhausted':<28}{_rate(summary.context_exhausted, summary.runs)}")
         print(f"    {'fallback report':<28}{_rate(summary.fallback_reports, summary.runs)}")
         print(f"    {'excluded from training':<28}{_rate(summary.excluded, summary.runs)}"
@@ -395,7 +402,7 @@ async def cmd_eval(args: argparse.Namespace, *, opener: Opener | None = None) ->
                       slots=args.slots, threads=args.threads, ctx_per_slot=args.ctx_per_slot,
                       timeout_s=args.timeout, max_retries=args.retries,
                       max_tokens=args.max_tokens, temperature=args.temperature,
-                      trajectories=directory,
+                      checkpoint=args.checkpoint, trajectories=directory,
                       deny=[withheld] if withheld is not None else []) as harness:
         try:
             outcome = await harness.swarm([task.question for task in tasks],

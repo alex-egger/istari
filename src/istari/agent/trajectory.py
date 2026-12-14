@@ -97,6 +97,9 @@ class RunStart(BaseModel):
     at: float
     max_tokens: int = Field(default=DEFAULT_MAX_TOKENS,
                             description="What one model call was allowed to produce.")
+    checkpoint: bool = Field(default=False,
+                             description="Whether the run could move to a new context when its "
+                                         "slot was nearly full.")
 
 
 class ToolCall(BaseModel):
@@ -130,6 +133,29 @@ class Message(BaseModel):
     at: float
 
 
+class Checkpoint(BaseModel):
+    """One segment boundary: what was carried forward, and what it cost.
+
+    segment is the number of the segment that ended. summary is what the model
+    wrote, or None when the harness carried what it knew instead; error says why
+    it did. tokens_before is what the segment's last call was sent, tokens_after
+    what the next segment's first call will be: the same prompt, the task and
+    the carried summary.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kind: Literal["checkpoint"] = "checkpoint"
+    segment: int
+    summary: dict[str, Any] | None = None
+    carried: list[str] = Field(default_factory=list,
+                               description="Paths carried into the next segment.")
+    tokens_before: int = 0
+    tokens_after: int = 0
+    error: str | None = None
+    at: float
+
+
 class RunEnd(BaseModel):
     """How the run ended, and what it produced."""
 
@@ -156,7 +182,7 @@ class VerdictEntry(BaseModel):
     at: float
 
 
-type TrajectoryEntry = Annotated[RunStart | Message | RunEnd | VerdictEntry,
+type TrajectoryEntry = Annotated[RunStart | Message | Checkpoint | RunEnd | VerdictEntry,
                                  Field(discriminator="kind")]
 
 _ENTRY_ADAPTER: Final[TypeAdapter[TrajectoryEntry]] = TypeAdapter(TrajectoryEntry)
@@ -333,7 +359,7 @@ class TrajectoryWriter:
                    provider=provider, model=model, root=root, serving=serving)
 
     async def start(self, *, charter: str, tools: Sequence[BaseTool], max_tool_calls: int,
-                    max_tokens: int = DEFAULT_MAX_TOKENS) -> None:
+                    max_tokens: int = DEFAULT_MAX_TOKENS, checkpoint: bool = False) -> None:
         """The header, before the first model call: what the model was given."""
         specs = [ToolSpec(name=tool.name, description=tool.description or "",
                           parameters=_tool_schema(tool)) for tool in tools]
@@ -343,7 +369,7 @@ class TrajectoryWriter:
             id=self.run_id, task=self._task, provider=self._provider, model=self._model,
             root=self._root, charter=charter, charter_sha256=_digest(charter), tools=specs,
             tools_sha256=digest, max_tool_calls=max_tool_calls, serving=self._serving,
-            at=time.time(), max_tokens=max_tokens))
+            at=time.time(), max_tokens=max_tokens, checkpoint=checkpoint))
 
     async def message(self, index: int, message: BaseMessage) -> None:
         """One message as the loop saw it, with anything from a secrets file withheld."""
@@ -373,6 +399,15 @@ class TrajectoryWriter:
             tool_calls=calls, tool_call_id=getattr(message, "tool_call_id", None),
             name=getattr(message, "name", None), status=getattr(message, "status", None),
             meta=_meta(message), redacted=sorted(withheld), at=time.time()))
+
+    async def checkpoint(self, *, segment: int, summary: BaseModel | dict[str, Any] | None,
+                         carried: Sequence[str], tokens_before: int, tokens_after: int,
+                         error: str | None = None) -> None:
+        """One segment boundary, written where it happened rather than at the end."""
+        data = summary.model_dump() if isinstance(summary, BaseModel) else summary
+        await self._append(Checkpoint(segment=segment, summary=data, carried=list(carried),
+                                      tokens_before=tokens_before, tokens_after=tokens_after,
+                                      error=error, at=time.time()))
 
     async def finish(self, *, stopped: StopReason, error: str | None,
                      artifact: BaseModel | dict[str, Any] | None) -> None:
