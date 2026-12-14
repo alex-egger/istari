@@ -5,9 +5,14 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -19,10 +24,30 @@ jobs:
           version: "0.13.13"
           enable-cache: true
       - name: Install
-        run: uv sync --python ${{ matrix.python-version }}
+        run: uv sync --python ${{ matrix.python-version }} --locked
       - name: Lint
-        run: uv run ruff check src tests
+        run: uv run --locked ruff check src tests
       - name: Type check
-        run: uv run ty check src tests
+        run: uv run --locked ty check src tests
       - name: Test
-        run: uv run pytest -q
+        run: uv run --locked pytest -q
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.13"
+          enable-cache: true
+      - name: Build wheel
+        run: uv build --wheel
+      - name: Install into a clean environment
+        run: |
+          uv venv .smoke-venv --python 3.13
+          uv pip install --python .smoke-venv/bin/python dist/*.whl
+      - name: Smoke check the installed package
+        run: |
+          .smoke-venv/bin/istari --help
+          .smoke-venv/bin/python -c "from istari.tune import tasks; loaded = tasks.load_tasks(tasks.DEFAULT_TASKS); assert loaded, 'the wheel is missing its packaged question set'"
