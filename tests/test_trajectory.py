@@ -310,6 +310,23 @@ def test_a_base_url_is_recorded_without_its_credentials() -> None:
 # ---------- reading one back ----------
 
 
+def test_a_name_cannot_choose_where_the_trajectory_lands(tmp_path: Path) -> None:
+    writer = TrajectoryWriter.create(tmp_path / "trajectories", name="../../escape",
+                                     task="t", provider="local", model="fake", root=tmp_path)
+
+    assert writer.path.parent == tmp_path / "trajectories"
+    assert "/" not in writer.path.name, "one path component: the label cannot name a directory"
+    assert writer.path.name.startswith("..-..-escape-"), "the label is kept, made safe"
+
+
+def test_a_long_name_is_cut_to_what_a_file_system_takes(tmp_path: Path) -> None:
+    writer = TrajectoryWriter.create(tmp_path / "trajectories", name="x" * 500, task="t",
+                                     provider="local", model="fake", root=tmp_path)
+
+    # 80 characters of label, a stamp, a suffix and the extension.
+    assert len(writer.path.name) < 120
+
+
 def test_a_missing_trajectory_is_empty(tmp_path: Path) -> None:
     assert read_trajectory(tmp_path / "nothing.jsonl") == []
 

@@ -22,6 +22,7 @@ from typing import Any
 from istari.agent.grounding import ReadEvidence
 from istari.agent.schema import StepRecord, ToolResultStep
 from istari.agent.validate import NO_ARTIFACT, Finding, Verdict, validate_fields
+from istari.childenv import child_env
 from istari.swarm.git import changed_paths, head_paths, index_drift
 
 from .schema import ChangeArtifact
@@ -37,11 +38,16 @@ async def run_command(command: Sequence[str], cwd: Path, *,
     string would invite the model to be one keystroke away from choosing it.
     A command that does not exist is a failed check, not a crash: the operator
     mistyped a flag, and the run's evidence should still be written.
+
+    The environment is the inherited list in istari.childenv rather than this
+    process's: the command runs the target repository's own code, and a
+    credential in the environment is a credential that code can read.
     """
     try:
         process = await asyncio.create_subprocess_exec(
             *command,
             cwd=str(cwd),
+            env=child_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )

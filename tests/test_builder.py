@@ -7,6 +7,7 @@ be trusted to describe what it did.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ from istari.builder import ChangeArtifact, run_build, validate_change
 from istari.builder import cli as build_cli
 from istari.builder.record import BuildRecord
 from istari.builder.schema import BuildRun
-from istari.builder.validate import snapshot_finding
+from istari.builder.validate import run_command, snapshot_finding
 from istari.results import read_records, results_path
 from istari.swarm import GitError, MergeOutcome, MergeQueue, WorktreePool, commit_paths
 from istari.swarm.git import index_snapshot
@@ -294,6 +295,18 @@ async def test_the_test_command_runs_in_the_worktree(tmp_path: Path) -> None:
         test_cmd=["python3", "-c", "import pathlib, sys; sys.exit(pathlib.Path('a.py').read_text().strip() != 'VALUE = 2')"])
 
     assert verdict.passed, next(f for f in verdict.findings if not f.passed).detail
+
+
+async def test_the_test_command_does_not_inherit_credentials(tmp_path: Path,
+                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-must-not-reach-the-tests")
+
+    passed, tail = await run_command(
+        [sys.executable, "-c",
+         "import os; print(os.environ.get('OPENAI_API_KEY', 'absent'), bool(os.environ.get('PATH')))"],
+        tmp_path)
+
+    assert passed and tail == "absent True", "the repository's own code is not shown the keys"
 
 
 # ---------- what the commit will take, either side of the tests ----------

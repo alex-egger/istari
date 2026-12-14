@@ -7,7 +7,7 @@ ties them together for builders: a swarm task that acquires a worktree, runs the
 builder in it, and submits the branch to the merge queue.
 """
 
-from .git import GitError, changed_paths, commit_paths, git, ref_exists
+from .git import GitError, GitTimeout, changed_paths, commit_paths, git, ref_exists
 from .journal import EntryKind, Journal, JournalEntry
 from .merge import MergeOutcome, MergeQueue, MergeState
 from .scheduler import (
@@ -24,7 +24,7 @@ from .worktrees import Worktree, WorktreePool
 
 __all__ = [
     "DEFAULT_SCRATCHPAD_TOKENS",
-    "EntryKind", "GitError", "Journal", "JournalEntry",
+    "EntryKind", "GitError", "GitTimeout", "Journal", "JournalEntry",
     "MergeOutcome", "MergeQueue", "MergeState",
     "Outcome", "Scheduler", "Task", "TaskResult", "TaskRunner", "TaskState",
     "Worktree", "WorktreePool",

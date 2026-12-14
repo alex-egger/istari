@@ -9,6 +9,12 @@ Two global options are set on every call. core.quotePath is off, because an
 agent's file names are compared against git's output and a quoted path would
 never match. commit.gpgsign is off, because a harness commit in a worktree
 should not depend on a signing key being present.
+
+The environment is the inherited list from istari.childenv with
+GIT_TERMINAL_PROMPT off, stdin is /dev/null, and every command has a timeout.
+Git here is local and unattended: a command that stops to ask for a credential,
+or waits on a lock somebody else holds, is a swarm that neither finishes nor
+fails.
 """
 
 from __future__ import annotations
@@ -17,9 +23,19 @@ import asyncio
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Final
+
+from istari.childenv import child_env
 
 HARNESS_NAME = "istari"
 HARNESS_EMAIL = "istari@localhost"
+
+GIT_TIMEOUT_S: Final[float] = 120.0
+"""How long one git command may take.
+
+Long enough for a merge in a large repository, short enough that a lock held
+by somebody else does not hold a slot until the operator notices.
+"""
 
 _GLOBAL = ("-c", "core.quotePath=false", "-c", "commit.gpgsign=false")
 
@@ -32,24 +48,44 @@ class GitError(RuntimeError):
     that explains what happened.
     """
 
-    def __init__(self, argv: Sequence[str], returncode: int, stderr: str,
+    def __init__(self, argv: Sequence[str], returncode: int | None, stderr: str,
                  stdout: str = "") -> None:
         self.argv = tuple(argv)
         self.returncode = returncode
         self.stderr = stderr
         self.stdout = stdout
+        status = f"failed ({returncode})" if returncode is not None else "did not finish"
         detail = (stderr.strip() or stdout.strip() or "no output")[-400:]
-        super().__init__(f"git {' '.join(argv)} failed ({returncode}): {detail}")
+        super().__init__(f"git {' '.join(argv)} {status}: {detail}")
+
+
+class GitTimeout(GitError):
+    """A git command that was still running when its time ran out.
+
+    A GitError with no return code: nothing came back, so a caller that reads
+    stderr or stdout to tell a merge conflict from a failure would read an
+    empty string and decide on nothing.
+    """
+
+    def __init__(self, argv: Sequence[str], timeout: float) -> None:
+        super().__init__(argv, None, f"timed out after {timeout:.0f}s")
+        self.timeout = timeout
 
 
 def _run(argv: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *_GLOBAL, *argv],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        return subprocess.run(
+            ["git", *_GLOBAL, *argv],
+            cwd=str(cwd),
+            env=child_env(extra={"GIT_TERMINAL_PROMPT": "0"}),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=GIT_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitTimeout(argv, GIT_TIMEOUT_S) from exc
 
 
 async def git(*args: str, cwd: Path, check: bool = True) -> str:

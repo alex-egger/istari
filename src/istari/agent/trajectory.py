@@ -43,6 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 # Re-exported under their own names: the rule moved to istari.secrets so the
 # tools can use it, and the names this module has always had still resolve here.
+from istari.results import safe_name
 from istari.secrets import SAFE_DOTENV_SUFFIXES as SAFE_DOTENV_SUFFIXES
 from istari.secrets import SECRET_NAMES as SECRET_NAMES
 from istari.secrets import SECRET_SUFFIXES as SECRET_SUFFIXES
@@ -53,6 +54,9 @@ from .schema import StopReason
 from .validate import Verdict
 
 SCHEMA_VERSION: Final[int] = 1
+
+MAX_NAME_CHARS: Final[int] = 80
+"""How much of a caller's label the file name may carry."""
 
 _ROLES: Final[dict[str, str]] = {
     "human": "user", "ai": "assistant", "tool": "tool", "system": "system",
@@ -316,9 +320,15 @@ class TrajectoryWriter:
     @classmethod
     def create(cls, directory: Path, *, name: str, task: str, provider: str, model: str,
                root: str | Path, serving: dict[str, Any] | None = None) -> TrajectoryWriter:
-        """A writer for a new file in directory, named for the run it will hold."""
+        """A writer for a new file in directory, named for the run it will hold.
+
+        name is a caller's label - a swarm task id, an agent's name - and it
+        becomes a file name here. safe_name keeps it one path component, so an
+        id with a slash in it cannot choose a directory, and the length is
+        capped so a long id cannot make a name the filesystem refuses.
+        """
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        run_id = f"{name}-{stamp}-{uuid.uuid4().hex[:6]}"
+        run_id = f"{safe_name(name)[:MAX_NAME_CHARS]}-{stamp}-{uuid.uuid4().hex[:6]}"
         return cls(Path(directory) / f"{run_id}.jsonl", run_id=run_id, task=task,
                    provider=provider, model=model, root=root, serving=serving)
 
